@@ -1,0 +1,21 @@
+# Adrenaline 8 plugin list (ms0:/seplugins/plugins.txt = ux0:pspemu/seplugins/).
+# Replaces game.txt / VSH.TXT, which Adrenaline 8 ignores.
+# Format: runlevel, path, on|off. A game ID (from the disc) loads a plugin for that game only.
+# Comments only on their own lines.
+
+# GePatch dev build, only for the three test games
+UCES00002, ms0:/seplugins/ge_patch_dev.prx, on
+UCUS98646, ms0:/seplugins/ge_patch_dev.prx, on
+UCES00304, ms0:/seplugins/ge_patch_dev.prx, on
+
+# XMB: off since dev3; turn on to retest the XMB
+vsh, ms0:/seplugins/ge_patch_dev.prx, off
+
+# Adrenaline 8 has a built-in NoDRM engine (Recovery menu: NoDRM engine), so npdrm_free stays off
+game, ms0:/seplugins/npdrm_free.prx, off
+vsh, ms0:/seplugins/npdrm_free.prx, off
+
+# Older builds and other plugins, for A/B tests (enable only one GePatch at a time)
+game, ms0:/seplugins/ge_patch.prx, off
+game, ms0:/seplugins/ge_patch_up.prx, off
+game, ms0:/seplugins/camera_patch_lite.prx, off

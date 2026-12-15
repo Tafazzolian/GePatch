@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev6"
+#define GEPATCH_DEV_VERSION "dev7"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -96,9 +96,11 @@ static int firstSeen(SeenSet *set, u32 value) {
 
 static SeenSet seen_screen, seen_framebuf, seen_fbtex, seen_tex, seen_xfer, seen_display;
 
-// Hold R at game boot for "upstream mode": viewport/offset/scissor/region
+// Hold D-pad Up at game boot for "upstream mode": viewport/offset/scissor/region
 // forced to full screen exactly as GePatch v0.2 did, and no drop rules.
 // The video fallback and logging stay. For A/B tests without reinstalling.
+// Not R (dev4-dev6): on Adrenaline 8, R at launch makes the CFW boot BOOT.BIN,
+// and L skips all plugins; SELECT opens its VSH menu in the XMB.
 static int fixes_enabled = 1;
 static int upstream_screen = 0;
 // Bisect switches (dev5), buttons held at game boot:
@@ -1320,7 +1322,7 @@ int module_start(SceSize args, void *argp) {
     return 0;
   }
 
-  if (pad.Buttons & PSP_CTRL_RTRIGGER) {
+  if (pad.Buttons & PSP_CTRL_UP) {
     fixes_enabled = 0;
     upstream_screen = 1;
   }
@@ -1336,7 +1338,7 @@ int module_start(SceSize args, void *argp) {
     video_switch = 0;
   log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log %s\n",
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
-      upstream_screen ? "upstream(R)" : "scaled",
+      upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on");
   if (pad.Buttons & PSP_CTRL_SQUARE)
