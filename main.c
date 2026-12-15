@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev1"
+#define GEPATCH_DEV_VERSION "dev2"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -94,7 +94,32 @@ static int firstSeen(SeenSet *set, u32 value) {
   return 0;
 }
 
-static SeenSet seen_screen, seen_framebuf, seen_fbtex;
+static SeenSet seen_screen, seen_framebuf, seen_fbtex, seen_tex, seen_xfer, seen_display;
+
+// dev2 drop rules (textures read from real VRAM or from inside a render
+// target, block transfers into real VRAM). Hold R at game boot to turn them
+// off and get dev1 behaviour, for A/B comparison without reinstalling.
+static int fixes_enabled = 1;
+
+// Last framebuffer pixel format the game set (original, before rewrite).
+static u32 game_fb_format = GE_FORMAT_565;
+
+// Render targets: start address in fake VRAM and size in bytes. With the
+// fixes on this survives across lists and covers the whole target; with
+// them off it is per list and covers 0x400 bytes, as upstream did.
+#define FBREG_MAX 32
+static struct {
+  u32 addr;
+  u32 size;
+} fbreg[FBREG_MAX];
+static u32 fbreg_count;
+
+// Real VRAM holds GePatch's native color and depth buffers; only the last
+// 8 KB is free. Anything the game reads from or copies into the rest is
+// garbage or corrupts the native picture. Covers the VRAM mirrors too.
+static int inNativeVram(u32 addr) {
+  return (addr & 0x0f000000) == 0x04000000 && (addr & 0x1fffff) < 0x1fe000;
+}
 
 // Counters for the periodic "stats" line; reset after each report.
 static struct {
@@ -266,6 +291,7 @@ typedef struct {
   u32 framebufptr;
   u32 framebufwidth;
   u32 *framebufwidth_addr;
+  u32 *framebufptr_addr;
   u32 framebuf;
 
   u32 base;
@@ -284,8 +310,6 @@ typedef struct {
   StackEntry stack[64];
   u32 curr_stack;
 
-  u32 framebuf_addr[16];
-  u32 framebuf_count;
 } GeState;
 
 static GeState state;
@@ -355,8 +379,28 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
   }
 }
 
+// For words GePatch rewrites in place (framebuffer pointer, width, format):
+// the game's original word, even when the list is re-sent after an earlier
+// rewrite. Upstream read its own rewritten values back on re-sent lists.
+static u32 originalWord(u32 *list) {
+  PatchEntry *e = patchLookup(patch_table, (u32)list);
+  if (e && e->written == *list) {
+    e->stamp = patch_clock;
+    return e->original;
+  }
+  return *list;
+}
+
+static void rewriteWord(u32 *list, u32 original, u32 new_word) {
+  *list = new_word;
+  if (patchStore(patch_table, (u32)list, new_word, original, patch_clock))
+    stats.evict++;
+}
+
 void resetGeState() {
   memset(&state, 0, sizeof(GeState));
+  if (!fixes_enabled)
+    fbreg_count = 0;
 }
 
 int push(StackEntry *data) {
@@ -375,26 +419,27 @@ StackEntry *pop() {
 }
 
 int findFramebuf(u32 framebuf) {
-  int i;
-  for (i = 0; i < state.framebuf_count; i++) {
-    // Some textures point to within the framebuf.
-    // If we want to be correct we should record the pixelsize, linewidth and height.
-    if (framebuf >= state.framebuf_addr[i] && framebuf < (state.framebuf_addr[i] + 0x400)) {
+  u32 i;
+  for (i = 0; i < fbreg_count; i++) {
+    if (framebuf >= fbreg[i].addr && framebuf < fbreg[i].addr + fbreg[i].size)
       return i;
-    }
   }
 
   return -1;
 }
 
-int insertFramebuf(u32 framebuf) {
+int insertFramebuf(u32 framebuf, u32 size) {
   int res = findFramebuf(framebuf);
-  if (res >= 0)
+  if (res >= 0) {
+    if (fbreg[res].addr == framebuf && size > fbreg[res].size)
+      fbreg[res].size = size;
     return res;
+  }
 
-  if (state.framebuf_count < (sizeof(state.framebuf_addr) / sizeof(u32))) {
-    state.framebuf_addr[state.framebuf_count] = framebuf;
-    return state.framebuf_count++;
+  if (fbreg_count < FBREG_MAX) {
+    fbreg[fbreg_count].addr = framebuf;
+    fbreg[fbreg_count].size = size;
+    return fbreg_count++;
   }
 
   return -1;
@@ -768,18 +813,24 @@ exit_loop:
         // break;
 
       case GE_CMD_FRAMEBUFPIXFORMAT:
-        *list = (cmd << 24) | PIXELFORMAT;
+        op = originalWord(list);
+        state.ge_cmd[cmd] = op & 0xffffff;
+        game_fb_format = op & 3;
+        rewriteWord(list, op, (cmd << 24) | PIXELFORMAT);
         break;
 
       case GE_CMD_FRAMEBUFPTR:
       case GE_CMD_FRAMEBUFWIDTH:
       {
+        op = originalWord(list);
+        state.ge_cmd[cmd] = op & 0xffffff;
         if (cmd == GE_CMD_FRAMEBUFPTR) {
-          *list = (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
+          rewriteWord(list, op, (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff));
           state.framebufptr = op;
+          state.framebufptr_addr = list;
         } else {
           u16 pitch = (op & 0xffff) != 512 ? (op & 0xffff) : 960;
-          *list = (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch;
+          rewriteWord(list, op, (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch);
           state.framebufwidth = op;
           state.framebufwidth_addr = list;
         }
@@ -792,18 +843,19 @@ exit_loop:
           if (pitch == 512 || pitch == 960) {
             state.ignore_framebuf = 0;
           } else {
-            *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0;
+            rewriteWord(state.framebufwidth_addr, state.framebufwidth,
+                        (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0);
             state.ignore_framebuf = 1;
           }
 
-          // A re-sent list shows ptr 0 here (already rewritten); see STATUS.md.
           if (firstSeen(&seen_framebuf, (state.framebufptr & 0xffffff) ^ (pitch << 20)))
             log("framebuf ptr=%06x width=%u fmt=%u %s\n",
                 (unsigned int)(state.framebufptr & 0xffffff), (unsigned int)pitch,
-                (unsigned int)(state.ge_cmd[GE_CMD_FRAMEBUFPIXFORMAT] & 3),
-                state.ignore_framebuf ? "IGNORED" : "drawn");
+                (unsigned int)game_fb_format, state.ignore_framebuf ? "IGNORED" : "drawn");
 
-          insertFramebuf(state.framebuf);
+          // Size of the target as the game sees it (272 rows assumed).
+          insertFramebuf(state.framebuf, fixes_enabled ?
+                         pitch * 272 * (game_fb_format == GE_FORMAT_8888 ? 4 : 2) : 0x400);
 
           state.framebufptr = 0;
           state.framebufwidth = 0;
@@ -852,14 +904,58 @@ exit_loop:
             state.ignore_texture = 1;
             if (firstSeen(&seen_fbtex, texaddr))
               log("texture %08x is a render target: its draws are dropped\n", (unsigned int)texaddr);
+          } else if (fixes_enabled && inNativeVram(texaddr)) {
+            state.ignore_texture = 1;
+            if (firstSeen(&seen_fbtex, texaddr))
+              log("texture %08x is in real VRAM (native buffers): its draws are dropped\n",
+                  (unsigned int)texaddr);
           } else {
             state.ignore_texture = 0;
+            if (((texaddr & 0x0f000000) == 0x04000000 || (texaddr & 0x0fc00000) == FAKE_VRAM) &&
+                firstSeen(&seen_tex, texaddr))
+              log("texture %08x in (fake) VRAM, bufw=%u fmt=%u\n", (unsigned int)texaddr,
+                  (unsigned int)(state.texbufwidth[index] & 0xffff),
+                  (unsigned int)(state.ge_cmd[GE_CMD_TEXFORMAT] & 0xf));
           }
 
           state.texbufptr[index] = 0;
           state.texbufwidth[index] = 0;
         }
 
+        break;
+      }
+
+      // Block transfers (GE memcpy between buffers).
+      case GE_CMD_TRANSFERSTART:
+      {
+        u32 src = ((state.ge_cmd[GE_CMD_TRANSFERSRCW] & 0xff0000) << 8) |
+                  (state.ge_cmd[GE_CMD_TRANSFERSRC] & 0xffffff);
+        u32 dst = ((state.ge_cmd[GE_CMD_TRANSFERDSTW] & 0xff0000) << 8) |
+                  (state.ge_cmd[GE_CMD_TRANSFERDST] & 0xffffff);
+        u32 dstw = state.ge_cmd[GE_CMD_TRANSFERDSTW] & 0xffff;
+        u32 w = (state.ge_cmd[GE_CMD_TRANSFERSIZE] & 0x3ff) + 1;
+        u32 h = ((state.ge_cmd[GE_CMD_TRANSFERSIZE] >> 10) & 0x3ff) + 1;
+        u32 bpp = (data & 1) ? 4 : 2;
+        int from_target = findFramebuf(src) >= 0 || inNativeVram(src);
+        int dropped = 0;
+
+        if (fixes_enabled) {
+          if (inNativeVram(dst)) {
+            // Would overwrite the native color/depth buffers.
+            *list = 0;
+            dropped = 1;
+          } else if (from_target) {
+            // A copy of a render target: the copy is garbage too, so treat
+            // the destination as a render target for texture checks.
+            insertFramebuf(dst, dstw * h * bpp);
+          }
+        }
+
+        if (firstSeen(&seen_xfer, src ^ (dst << 1)))
+          log("xfer src=%08x/%u dst=%08x/%u %ux%u bpp=%u%s%s\n", (unsigned int)src,
+              (unsigned int)(state.ge_cmd[GE_CMD_TRANSFERSRCW] & 0xffff), (unsigned int)dst,
+              (unsigned int)dstw, (unsigned int)w, (unsigned int)h, (unsigned int)bpp,
+              from_target ? " from-target" : "", dropped ? " DROPPED" : "");
         break;
       }
 
@@ -1027,6 +1123,9 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   stats.flips++;
   reportStats();
 
+  if (firstSeen(&seen_display, (u32)topaddr ^ ((u32)bufferwidth << 1) ^ (u32)pixelformat))
+    log("display buffer %08x width=%d fmt=%d\n", (unsigned int)topaddr, bufferwidth, pixelformat);
+
   native = topaddr && native_frame_ready && !videoPlaybackActive();
   if (native != previous_mode) {
     log("display %s buf=%08x width=%d fmt=%d\n", native ? "native" : "psp",
@@ -1124,7 +1223,10 @@ int module_start(SceSize args, void *argp) {
     return 0;
   }
 
-  log("GePatchDev %s loaded\n", GEPATCH_DEV_VERSION);
+  if (pad.Buttons & PSP_CTRL_RTRIGGER)
+    fixes_enabled = 0;
+  log("GePatchDev %s loaded, fixes %s\n", GEPATCH_DEV_VERSION,
+      fixes_enabled ? "on" : "OFF (R held)");
 
   _sceGeEdramGetAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE47E40E4);
   _sceGeEdramGetSize = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1F6752AD);
