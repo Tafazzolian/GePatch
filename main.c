@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev2"
+#define GEPATCH_DEV_VERSION "dev3"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -96,17 +96,17 @@ static int firstSeen(SeenSet *set, u32 value) {
 
 static SeenSet seen_screen, seen_framebuf, seen_fbtex, seen_tex, seen_xfer, seen_display;
 
-// dev2 drop rules (textures read from real VRAM or from inside a render
-// target, block transfers into real VRAM). Hold R at game boot to turn them
-// off and get dev1 behaviour, for A/B comparison without reinstalling.
+// Drop rules: textures read from real VRAM, block transfers into real
+// VRAM. Hold R at game boot to turn them off (A/B without reinstalling).
 static int fixes_enabled = 1;
 
 // Last framebuffer pixel format the game set (original, before rewrite).
 static u32 game_fb_format = GE_FORMAT_565;
 
-// Render targets: start address in fake VRAM and size in bytes. With the
-// fixes on this survives across lists and covers the whole target; with
-// them off it is per list and covers 0x400 bytes, as upstream did.
+// Render targets seen in the current list: start address and the bytes
+// treated as "inside" (0x400, as upstream). dev2 kept them across lists and
+// over the whole target; Ridge Racers reuses render-target memory for
+// textures, so that dropped its menus.
 #define FBREG_MAX 32
 static struct {
   u32 addr;
@@ -291,7 +291,6 @@ typedef struct {
   u32 framebufptr;
   u32 framebufwidth;
   u32 *framebufwidth_addr;
-  u32 *framebufptr_addr;
   u32 framebuf;
 
   u32 base;
@@ -345,10 +344,6 @@ static void videoFrameConverted(void *address, int width) {
 
 // ---- Screen-space scaling (viewport, offset, scissor, region) ----
 
-// The game's latest screen offset per axis, in 1/16 pixel. Kept across
-// lists because games often set it once in a different list.
-static unsigned int game_offset16[2] = { (2048 - PSP_W / 2) << 4, (2048 - PSP_H / 2) << 4 };
-
 // In the module's own (kernel) memory: 4096 * 16 bytes = 64 KB. Not in the
 // unallocated RAM above 0x0A000000 like GePatch's buffers, because on
 // Adrenaline 8 that RAM is partition 11, which Inferno's ISO cache and
@@ -359,7 +354,7 @@ static unsigned int patch_clock = 0; // +1 per enqueued list
 static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
   unsigned int word = *list;
   unsigned int new_word;
-  int result = scaleScreenWord(patch_table, patch_clock, (u32)list, word, game_offset16, &new_word);
+  int result = scaleScreenWord(patch_table, patch_clock, (u32)list, word, &new_word);
 
   if (result == SCREEN_RESENT) {
     stats.resent++;
@@ -373,34 +368,15 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
 
   if (firstSeen(&seen_screen, word)) {
     int unusual = (cmd == GE_CMD_OFFSETX || cmd == GE_CMD_OFFSETY) &&
-                  scalePivot16(data & 0xffff, cmd == GE_CMD_OFFSETX ? PSP_W : PSP_H) != 2048 * 16;
+                  offsetIsUnusual(data & 0xffff, cmd == GE_CMD_OFFSETX ? PSP_W : PSP_H);
     log("screen cmd=%02x %06x -> %06x%s\n", (unsigned int)cmd, (unsigned int)data,
-        (unsigned int)(new_word & 0xffffff), unusual ? " (unusual offset, kept)" : "");
+        (unsigned int)(new_word & 0xffffff), unusual ? " (unusual offset: not exact)" : "");
   }
-}
-
-// For words GePatch rewrites in place (framebuffer pointer, width, format):
-// the game's original word, even when the list is re-sent after an earlier
-// rewrite. Upstream read its own rewritten values back on re-sent lists.
-static u32 originalWord(u32 *list) {
-  PatchEntry *e = patchLookup(patch_table, (u32)list);
-  if (e && e->written == *list) {
-    e->stamp = patch_clock;
-    return e->original;
-  }
-  return *list;
-}
-
-static void rewriteWord(u32 *list, u32 original, u32 new_word) {
-  *list = new_word;
-  if (patchStore(patch_table, (u32)list, new_word, original, patch_clock))
-    stats.evict++;
 }
 
 void resetGeState() {
   memset(&state, 0, sizeof(GeState));
-  if (!fixes_enabled)
-    fbreg_count = 0;
+  fbreg_count = 0;
 }
 
 int push(StackEntry *data) {
@@ -813,24 +789,23 @@ exit_loop:
         // break;
 
       case GE_CMD_FRAMEBUFPIXFORMAT:
-        op = originalWord(list);
-        state.ge_cmd[cmd] = op & 0xffffff;
-        game_fb_format = op & 3;
-        rewriteWord(list, op, (cmd << 24) | PIXELFORMAT);
+        // Reads back 565 when the list is re-sent (already rewritten).
+        game_fb_format = data & 3;
+        *list = (cmd << 24) | PIXELFORMAT;
         break;
 
       case GE_CMD_FRAMEBUFPTR:
       case GE_CMD_FRAMEBUFWIDTH:
       {
-        op = originalWord(list);
-        state.ge_cmd[cmd] = op & 0xffffff;
+        // dev2 recovered the original words through the patch table; that
+        // misfires because the word written here (ptr 0) is also a normal
+        // game value. Upstream behaviour: a re-sent list reads ptr 0.
         if (cmd == GE_CMD_FRAMEBUFPTR) {
-          rewriteWord(list, op, (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff));
+          *list = (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
           state.framebufptr = op;
-          state.framebufptr_addr = list;
         } else {
           u16 pitch = (op & 0xffff) != 512 ? (op & 0xffff) : 960;
-          rewriteWord(list, op, (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch);
+          *list = (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch;
           state.framebufwidth = op;
           state.framebufwidth_addr = list;
         }
@@ -843,8 +818,7 @@ exit_loop:
           if (pitch == 512 || pitch == 960) {
             state.ignore_framebuf = 0;
           } else {
-            rewriteWord(state.framebufwidth_addr, state.framebufwidth,
-                        (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0);
+            *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0;
             state.ignore_framebuf = 1;
           }
 
@@ -853,9 +827,7 @@ exit_loop:
                 (unsigned int)(state.framebufptr & 0xffffff), (unsigned int)pitch,
                 (unsigned int)game_fb_format, state.ignore_framebuf ? "IGNORED" : "drawn");
 
-          // Size of the target as the game sees it (272 rows assumed).
-          insertFramebuf(state.framebuf, fixes_enabled ?
-                         pitch * 272 * (game_fb_format == GE_FORMAT_8888 ? 4 : 2) : 0x400);
+          insertFramebuf(state.framebuf, 0x400);
 
           state.framebufptr = 0;
           state.framebufwidth = 0;
@@ -1202,7 +1174,12 @@ static void installVideoHooks(const char *module) {
 }
 
 static int onModuleStart(SceModule *module) {
+  static int modules_logged = 0;
   int result = previous_module_handler ? previous_module_handler(module) : 0;
+  if (modules_logged < 48) {
+    modules_logged++;
+    log("module %s\n", module->modname);
+  }
   if (strstr(module->modname, "Mpegbase") || strstr(module->modname, "mpegbase"))
     installVideoHooks(module->modname);
   return result;

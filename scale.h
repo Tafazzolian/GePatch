@@ -38,21 +38,19 @@ static inline unsigned int floatToF24(float f) {
  * Pixel x on the PSP = xscale * ndc + xcenter - offsetx (drawing space is
  * 0..4095, offset in 1/16 pixel). Doubling the result needs
  *   scale' = 2*scale, center' = 2*center - K, offset' = 2*offset - K
- * for one pivot K shared by center and offset. K = 2048 keeps the usual
- * libGu setup (center 2048, offset 2048 - 240) centred in drawing space and
- * makes center 2048 a fixed point. For an unusual offset where 2*offset-2048
- * would leave drawing space, K = offset (offset kept, only center moves).
- * `dim` is the PSP screen size on that axis (480 or 272).
+ * for one pivot K. K is fixed at 2048, so each word is scaled on its own:
+ * a center must not depend on an offset set elsewhere (dev2 did that, and
+ * libGu's init list, which sets offset 0, pushed LocoRoco's center to 4096).
+ * Every game seen so far keeps center/offset near 2048. An offset below
+ * 1024 can't be doubled this way (it clamps to 0); it is logged as unusual.
  */
-static inline int scalePivot16(unsigned int offset16, int dim) {
+static inline int offsetIsUnusual(unsigned int offset16, int dim) {
   int scaled = 2 * (int)offset16 - 2048 * 16;
-  if (scaled >= 0 && scaled + 2 * dim * 16 <= 4096 * 16)
-    return 2048 * 16;
-  return (int)offset16;
+  return scaled < 0 || scaled + 2 * dim * 16 > 4096 * 16;
 }
 
-static inline unsigned int scaleOffset16(unsigned int offset16, int dim) {
-  int v = 2 * (int)offset16 - scalePivot16(offset16, dim);
+static inline unsigned int scaleOffset16(unsigned int offset16) {
+  int v = 2 * (int)offset16 - 2048 * 16;
   if (v < 0)
     v = 0;
   if (v > 0xffff)
@@ -64,8 +62,8 @@ static inline unsigned int scaleViewportScale(unsigned int data) {
   return floatToF24(2.0f * f24ToFloat(data));
 }
 
-static inline unsigned int scaleViewportCenter(unsigned int data, unsigned int offset16, int dim) {
-  return floatToF24(2.0f * f24ToFloat(data) - (float)scalePivot16(offset16, dim) / 16.0f);
+static inline unsigned int scaleViewportCenter(unsigned int data) {
+  return floatToF24(2.0f * f24ToFloat(data) - 2048.0f);
 }
 
 /*
@@ -166,23 +164,17 @@ static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int 
 /*
  * Scale the viewport/offset/region/scissor word found at list address
  * `addr`. `clock` is any counter that advances over time (one per enqueued
- * list in the plugin); it only orders entries for eviction. offset16[0..1] is the game's latest X/Y offset (1/16 pixel); it is
- * updated from OFFSETX/OFFSETY words, including re-sent ones, and used for
- * the viewport center. *out receives the word to store.
+ * list in the plugin); it only orders entries for eviction. *out receives
+ * the word to store.
  */
 static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigned int addr,
-                                  unsigned int word, unsigned int offset16[2], unsigned int *out) {
+                                  unsigned int word, unsigned int *out) {
   unsigned int cmd = word >> 24;
   unsigned int data = word & 0xffffff;
   unsigned int new_data;
   PatchEntry *e = patchLookup(table, addr);
 
   if (e && e->written == word) {
-    unsigned int orig = e->original & 0xffffff;
-    if (cmd == GE_CMD_OFFSETX)
-      offset16[0] = orig & 0xffff;
-    else if (cmd == GE_CMD_OFFSETY)
-      offset16[1] = orig & 0xffff;
     e->stamp = clock;
     *out = word;
     return SCREEN_RESENT;
@@ -194,18 +186,12 @@ static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigne
       new_data = scaleViewportScale(data);
       break;
     case GE_CMD_VIEWPORTXCENTER:
-      new_data = scaleViewportCenter(data, offset16[0], PSP_W);
-      break;
     case GE_CMD_VIEWPORTYCENTER:
-      new_data = scaleViewportCenter(data, offset16[1], PSP_H);
+      new_data = scaleViewportCenter(data);
       break;
     case GE_CMD_OFFSETX:
-      offset16[0] = data & 0xffff;
-      new_data = scaleOffset16(data & 0xffff, PSP_W);
-      break;
     case GE_CMD_OFFSETY:
-      offset16[1] = data & 0xffff;
-      new_data = scaleOffset16(data & 0xffff, PSP_H);
+      new_data = scaleOffset16(data & 0xffff);
       break;
     case GE_CMD_REGION1:
     case GE_CMD_SCISSOR1:

@@ -1,27 +1,28 @@
 # STATUS
 
-**Goal:** more PSP games at 960x544 in Adrenaline on the owner's Vita, by improving GePatch v0.2. Owner runs **Adrenaline 7**. First targets: **Ridge Racers** and **Killzone: Liberation** (`ux0:pspemu/ISO/KillzoneLiberation.www.download.ir.cso`; Ridge Racers is probably `UCES00304.iso`, unverified, the log prints the ID).
+**Goal:** more PSP games at 960x544 in Adrenaline on the owner's Vita, by improving GePatch v0.2. Owner runs **Adrenaline 7**. Test games: Ridge Racers (UCES-00002), Killzone: Liberation (UCUS-98646, the .cso), LocoRoco (UCES-00304, a control game that worked on upstream).
 
-**Stage:** dev2 built and installed on the Vita over FTP (2026-12-16), waiting for the owner's test. dev1 was never run on the device.
+**Stage:** dev3 installed on the Vita over FTP (2026-12-16), enabled in game.txt **and VSH.TXT** (XMB, owner allowed it once cutscenes worked). Waiting for the owner's test.
 
-**Last change (2026-12-16), dev2 on top of dev1:**
-1. The patch table also keeps the original FRAMEBUFPTR/WIDTH/PIXFORMAT words, so re-sent lists no longer report render target 0.
-2. Fixes, on by default and off when R is held at game boot: (a) drop draws whose texture is in real VRAM (native buffers live there); (b) the render-target registry persists across lists and covers the whole target (pitch × 272 × bpp), not 0x400 bytes; (c) drop block transfers into real VRAM; a copy made from a render target counts as a render target.
-3. Log adds: display buffers, textures in (fake) VRAM, block transfers, fixes on/off.
+**dev2 results (owner, 2026-12-16; log in `../vita-logs/2026-12-16/`, screenshots in `shots/`):**
+- Cutscenes play now (video fallback works: RR log shows video-begin/idle), except Killzone's intro. No mpegbase hooks were installed in Killzone, so it uses another decoder.
+- Killzone almost perfect in-game, thanks to the real-VRAM texture rule: the game hardcodes 0x04xxxxxx (display buffer 0x04000000, textures 0x04044000/0x04144000).
+- Ridge Racers worse: menus broken, race start froze. Cause of the menus: dev2's persistent full-size render-target registry. RR decodes video into 0x0A088000 (8888) and then reuses that memory for menu textures, which got dropped. Freeze cause unknown.
+- LocoRoco blank except text: dev1 bug. The center pivot came from the latest offset, and libGu's init list sets offset 0, so the center scaled 2048 → 4096 and the 3D landed off-screen.
 
-**Owner's symptoms (screenshots on ~/Desktop, 2026-12-15, upstream ge_patch):**
-- Ridge Racers: menus and the 3D car in menus are fine. In a race: the car body is black and partly missing, and a band at the bottom-left (y 345-544, x 0-945) shows a second, darker sky/scene. Likely an off-screen render pass (reflection/env map) drawn into the shared native buffer, while the car's layer that samples it gets dropped. dev2 does not target this yet; first read the log (framebuf/display buffer lines).
-- Killzone: the title screen is right in the left half (x < 480), with noise over it; the right half is pure noise. Suspects: textures or block transfers in real VRAM, or a post-process quad sampling a render target beyond upstream's 0x400-byte check. dev2's fixes target exactly these.
+**Last change, dev3:** center/offset scaled around a fixed pivot of 2048 (order-independent, regression test added); registry back to upstream (per list, 0x400 bytes); dev2's original-word recovery for FRAMEBUFPTR/FORMAT removed (our written ptr 0 is also a normal game value, so it misread double buffers); log of started module names (first 48). Kept: real-VRAM texture rule and VRAM transfer rule (R at boot = off).
 
-**Next:** owner plays both games with dev2 (normal, then R held at boot), then Claude fetches `ux0:pspemu/ge_patch_dev.txt` over FTP (`ftp://192.168.1.5:1337/ux0:/pspemu/ge_patch_dev.txt`, VitaShell FTP must be on) and picks dev3 from it.
+**Next:** owner tests dev3 (TODO.md), then Claude fetches the log over FTP and analyses it. If RR still freezes, ask for an R-held run to separate the VRAM rule from dev1 scaling.
 
 **Open threads:**
 - Ridge Racers off-screen pass: candidate dev3 = recognise display buffers (sceDisplaySetFrameBuf addresses) and drop draws to other 512-wide targets whose region is smaller than the screen. Rejected dropping all non-display targets: engines that draw the scene off-screen and composite it would go black.
 - Experiment worth one build: Sony's GE emulator may accept render targets in main RAM (the FRAMEBUFWIDTH high byte is the address high byte, like textures). If so, off-screen passes could render at PSP res into fake VRAM and effects would come back.
-- XMB: the owner allows GePatch in VSH.TXT once the video fix works. Wait until a game cutscene is confirmed with dev2; L held at Adrenaline/XMB boot skips the plugin if the XMB breaks.
+- XMB: dev3 is enabled in VSH.TXT (2026-12-16). If the XMB breaks: hold L while Adrenaline starts, or set the line to 0 with VitaShell. The owner said "the XMB runs at high res" before VSH.TXT had GePatch; unclear what they saw.
+- Killzone intro video: find its decoder in the dev3 module log, then hook it like mpegbase.
+- Patch-table evictions are high in Killzone (~12k per 5 s at 18k screen words/s). No double scaling seen yet (no doubled originals in the log). Grow the table if it shows up.
 - game.txt enables `nploader.prx`, which is not in seplugins (harmless, fails to load). Owner's original config: `~/Documents/Personal/gepatch/vita-backup/2026-12-16/`.
 - Adrenaline 8 partition-11 risk, see AGENTS.md (not relevant on the owner's v7).
 - Known gap: a game that copies an already-patched list to a new address gets it scaled twice.
 - Later steps: copy the frame only at sceDisplaySetFrameBuf when the game flips regularly; copy through-mode vertices instead of the in-place marker (fails for 10/20-byte layouts).
 
-**Updated:** 2026-12-16
+**Updated:** 2026-12-16 (after dev2 test)

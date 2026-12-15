@@ -1,10 +1,9 @@
-# TODO: awaiting the owner's test (dev2, installed 2026-12-16)
+# TODO: awaiting the owner's test (dev3, installed 2026-12-16)
 
-Close VitaShell FTP, fully restart Adrenaline, then:
+Turn VitaShell FTP off, fully restart Adrenaline. Key reminder: **L** held at boot = GePatch off entirely (unchanged); **R** held at game boot = GePatch on, but dev2/dev3's drop rules off.
 
-1. **Ridge Racers:** menu, then race for ~1 min. Is the car body back, and is the bottom-left band gone?
-2. **Killzone: Liberation:** title screen and the first level. Less noise? Is the right half drawn?
-3. **Cutscenes:** the intro video or a Killzone cutscene shows, and gameplay comes back sharp afterwards (dev1 video fallback, first on-device test).
-4. **A/B:** repeat 1-2 holding **R** while the game boots (fixes off). Note which is better.
-5. **Viewport/scissor scaling (dev1):** anything shifted, half-size or zoomed versus upstream? Hold **L** at boot = plugin off.
-6. Leave `ux0:pspemu/ge_patch_dev.txt` on the Vita and turn FTP back on; Claude fetches it. Photos of anything wrong to ~/Desktop.
+1. **XMB** (new): does it look right at high res? Do icon preview videos play?
+2. **LocoRoco**: is the 3D world back?
+3. **Ridge Racers**: menus as good as on upstream? Does the race still freeze? If it freezes, try again with **R** held at boot.
+4. **Killzone**: still almost perfect in-game? Intro video (expected still missing)?
+5. Leave FTP on afterwards; Claude fetches `ux0:pspemu/ge_patch_dev.txt` and the screenshots in `ux0:picture/SCREENSHOT`.

@@ -31,16 +31,15 @@ static void test_f24(void) {
 /* For a viewport/offset pair, the scaled setup must draw every point at
  * exactly twice its PSP pixel position. */
 static void check_axis(float scale, float center, unsigned int offset16, int dim, const char *what) {
-  unsigned int off[2] = { offset16, offset16 };
   unsigned int out, s2, c2, o2;
   int axis_x = dim == PSP_W;
   float ndc;
   reset();
-  scaleScreenWord(table, 1, 0x08900000, word(axis_x ? GE_CMD_OFFSETX : GE_CMD_OFFSETY, offset16), off, &out);
+  scaleScreenWord(table, 1, 0x08900000, word(axis_x ? GE_CMD_OFFSETX : GE_CMD_OFFSETY, offset16), &out);
   o2 = out & 0xffff;
-  scaleScreenWord(table, 1, 0x08900004, word(axis_x ? GE_CMD_VIEWPORTXSCALE : GE_CMD_VIEWPORTYSCALE, f24(scale)), off, &out);
+  scaleScreenWord(table, 1, 0x08900004, word(axis_x ? GE_CMD_VIEWPORTXSCALE : GE_CMD_VIEWPORTYSCALE, f24(scale)), &out);
   s2 = out & 0xffffff;
-  scaleScreenWord(table, 1, 0x08900008, word(axis_x ? GE_CMD_VIEWPORTXCENTER : GE_CMD_VIEWPORTYCENTER, f24(center)), off, &out);
+  scaleScreenWord(table, 1, 0x08900008, word(axis_x ? GE_CMD_VIEWPORTXCENTER : GE_CMD_VIEWPORTYCENTER, f24(center)), &out);
   c2 = out & 0xffffff;
   for (ndc = -1.0f; ndc <= 1.0f; ndc += 0.25f) {
     float want = 2.0f * pixel(scale, center, offset16, ndc);
@@ -52,20 +51,19 @@ static void check_axis(float scale, float center, unsigned int offset16, int dim
 }
 
 static void test_viewport(void) {
-  unsigned int off[2] = { (2048 - 240) << 4, (2048 - 136) << 4 };
   unsigned int out;
 
   /* Standard libGu full screen gives the values GePatch v0.2 hardcoded. */
   reset();
-  scaleScreenWord(table, 1, 0x08800000, word(GE_CMD_VIEWPORTXSCALE, f24(240)), off, &out);
+  scaleScreenWord(table, 1, 0x08800000, word(GE_CMD_VIEWPORTXSCALE, f24(240)), &out);
   CHECK(f24ToFloat(out) == 480.0f, "xscale 240 -> %f", f24ToFloat(out));
-  scaleScreenWord(table, 1, 0x08800004, word(GE_CMD_VIEWPORTYSCALE, f24(-136)), off, &out);
+  scaleScreenWord(table, 1, 0x08800004, word(GE_CMD_VIEWPORTYSCALE, f24(-136)), &out);
   CHECK(f24ToFloat(out) == -272.0f, "yscale -136 -> %f", f24ToFloat(out));
-  scaleScreenWord(table, 1, 0x08800008, word(GE_CMD_VIEWPORTXCENTER, f24(2048)), off, &out);
+  scaleScreenWord(table, 1, 0x08800008, word(GE_CMD_VIEWPORTXCENTER, f24(2048)), &out);
   CHECK(f24ToFloat(out) == 2048.0f, "xcenter 2048 -> %f", f24ToFloat(out));
-  scaleScreenWord(table, 1, 0x0880000c, word(GE_CMD_OFFSETX, (2048 - 240) << 4), off, &out);
+  scaleScreenWord(table, 1, 0x0880000c, word(GE_CMD_OFFSETX, (2048 - 240) << 4), &out);
   CHECK((out & 0xffff) == (2048 - 480) << 4, "offsetx -> %u", (out & 0xffff) >> 4);
-  scaleScreenWord(table, 1, 0x08800010, word(GE_CMD_OFFSETY, (2048 - 136) << 4), off, &out);
+  scaleScreenWord(table, 1, 0x08800010, word(GE_CMD_OFFSETY, (2048 - 136) << 4), &out);
   CHECK((out & 0xffff) == (2048 - 272) << 4, "offsety -> %u", (out & 0xffff) >> 4);
 
   check_axis(240, 2048, (2048 - 240) << 4, PSP_W, "full screen x");
@@ -73,9 +71,9 @@ static void test_viewport(void) {
   check_axis(120, 2048 - 120, (2048 - 240) << 4, PSP_W, "left half (split screen)");
   check_axis(-102, 2048, (2048 - 136) << 4, PSP_H, "letterbox 480x204");
   check_axis(64, 2048 - 176, (2048 - 240) << 4, PSP_W, "small 3D window");
-  check_axis(240, 240, 0, PSP_W, "offset 0 (unusual)");
-  check_axis(-136, 136, 0, PSP_H, "offset 0 y (unusual)");
-  check_axis(240, 3000, (3000 - 240) << 4, PSP_W, "offset near the top of drawing space");
+  check_axis(240, 2400, (2400 - 240) << 4, PSP_W, "offset 2160 (shifted right)");
+  check_axis(-136, 1500, (1500 - 136) << 4, PSP_H, "offset 1364 y (shifted up)");
+  CHECK(offsetIsUnusual(0, PSP_W) && !offsetIsUnusual((2048 - 240) << 4, PSP_W), "unusual offset check");
 }
 
 static void test_corners(void) {
@@ -88,7 +86,6 @@ static void test_corners(void) {
 }
 
 static void test_resent_lists(void) {
-  unsigned int off[2] = { (2048 - 240) << 4, (2048 - 136) << 4 };
   unsigned int list[4], out;
   unsigned int a = 0x08a00000;
   int r;
@@ -99,43 +96,42 @@ static void test_resent_lists(void) {
   list[2] = word(GE_CMD_SCISSOR1, (50 << 10) | 100);
 
   /* First pass scales. */
-  r = scaleScreenWord(table, 1, a, list[0], off, &out); list[0] = out;
+  r = scaleScreenWord(table, 1, a, list[0], &out); list[0] = out;
   CHECK(r == SCREEN_SCALED && f24ToFloat(out) == 480.0f, "first pass scales");
-  r = scaleScreenWord(table, 1, a + 4, list[1], off, &out); list[1] = out;
-  r = scaleScreenWord(table, 1, a + 8, list[2], off, &out); list[2] = out;
+  r = scaleScreenWord(table, 1, a + 4, list[1], &out); list[1] = out;
+  r = scaleScreenWord(table, 1, a + 8, list[2], &out); list[2] = out;
 
   /* Same list re-sent (static list CALLed again): untouched. */
-  r = scaleScreenWord(table, 1, a, list[0], off, &out);
+  r = scaleScreenWord(table, 1, a, list[0], &out);
   CHECK(r == SCREEN_RESENT && f24ToFloat(out) == 480.0f, "re-sent scale untouched (got %f)", f24ToFloat(out));
-  off[0] = 12345;
-  r = scaleScreenWord(table, 1, a + 4, list[1], off, &out);
-  CHECK(r == SCREEN_RESENT && off[0] == (2048 - 240) << 4, "re-sent offset restores the game's offset (%u)", off[0] >> 4);
-  r = scaleScreenWord(table, 1, a + 8, list[2], off, &out);
+  r = scaleScreenWord(table, 1, a + 4, list[1], &out);
+  CHECK(r == SCREEN_RESENT, "re-sent offset untouched");
+  r = scaleScreenWord(table, 1, a + 8, list[2], &out);
   CHECK(r == SCREEN_RESENT && out == word(GE_CMD_SCISSOR1, (100 << 10) | 200), "re-sent scissor untouched");
 
   /* Game rebuilds the list in the same buffer: scaled again from fresh data. */
   list[0] = word(GE_CMD_VIEWPORTXSCALE, f24(240));
-  r = scaleScreenWord(table, 1, a, list[0], off, &out);
+  r = scaleScreenWord(table, 1, a, list[0], &out);
   CHECK(r == SCREEN_SCALED && f24ToFloat(out) == 480.0f, "rebuilt list scaled once");
 
   /* Rebuilt with a different viewport: new value scaled. */
   list[0] = word(GE_CMD_VIEWPORTXSCALE, f24(120));
-  r = scaleScreenWord(table, 1, a, list[0], off, &out);
+  r = scaleScreenWord(table, 1, a, list[0], &out);
   CHECK(r == SCREEN_SCALED && f24ToFloat(out) == 240.0f, "changed viewport scaled (got %f)", f24ToFloat(out));
 
   /* A different command at a recorded address is never mistaken for ours. */
-  r = scaleScreenWord(table, 1, a, word(GE_CMD_VIEWPORTYSCALE, f24(240)), off, &out);
+  r = scaleScreenWord(table, 1, a, word(GE_CMD_VIEWPORTYSCALE, f24(240)), &out);
   CHECK(r == SCREEN_SCALED, "other command at same address scaled");
 }
 
 static void test_table(void) {
-  unsigned int i, out, off[2] = { 0, 0 };
+  unsigned int i, out;
   int evicted = 0;
   reset();
   /* PATCH_TABLE_PROBES + 1 addresses with the same hash. */
   for (i = 0; i <= PATCH_TABLE_PROBES; i++) {
     unsigned int addr = 0x08800000 + i * (PATCH_TABLE_SIZE << 2);
-    if (scaleScreenWord(table, 1, addr, word(GE_CMD_SCISSOR1, 1), off, &out) == SCREEN_EVICTED)
+    if (scaleScreenWord(table, 1, addr, word(GE_CMD_SCISSOR1, 1), &out) == SCREEN_EVICTED)
       evicted++;
   }
   CHECK(evicted == 1, "one eviction after %u colliding addresses (got %d)", PATCH_TABLE_PROBES + 1, evicted);
@@ -144,7 +140,7 @@ static void test_table(void) {
   reset();
   evicted = 0;
   for (i = 0; i < 4096; i++)
-    if (scaleScreenWord(table, 1, 0x08900000 + i * 4, word(GE_CMD_SCISSOR1, 1), off, &out) == SCREEN_EVICTED)
+    if (scaleScreenWord(table, 1, 0x08900000 + i * 4, word(GE_CMD_SCISSOR1, 1), &out) == SCREEN_EVICTED)
       evicted++;
   CHECK(evicted == 0, "no evictions for 4096 sequential words (got %d)", evicted);
   for (i = 0; i < 4096; i++) {
@@ -157,27 +153,37 @@ static void test_table(void) {
 /* A list re-sent every frame keeps its entry while one-off lists that
  * collide with it keep arriving (ring-buffer style allocation). */
 static void test_lru(void) {
-  unsigned int out, off[2] = { 0, 0 }, frame, i;
+  unsigned int out, frame, i;
   unsigned int live = 0x08800000;
   unsigned int stride = PATCH_TABLE_SIZE << 2; /* same hash as `live` */
   int evicted = 0, live_rescaled = 0;
   reset();
-  scaleScreenWord(table, 0, live, word(GE_CMD_SCISSOR1, (50 << 10) | 100), off, &out);
+  scaleScreenWord(table, 0, live, word(GE_CMD_SCISSOR1, (50 << 10) | 100), &out);
   {
     unsigned int live_word = out;
     for (frame = 1; frame < 200; frame++) {
-      int r = scaleScreenWord(table, frame, live, live_word, off, &out);
+      int r = scaleScreenWord(table, frame, live, live_word, &out);
       if (r != SCREEN_RESENT)
         live_rescaled++;
       for (i = 0; i < 3; i++) {
         unsigned int addr = live + stride * (1 + (frame * 3 + i) % 64);
-        if (scaleScreenWord(table, frame, addr, word(GE_CMD_SCISSOR1, 1), off, &out) == SCREEN_EVICTED)
+        if (scaleScreenWord(table, frame, addr, word(GE_CMD_SCISSOR1, 1), &out) == SCREEN_EVICTED)
           evicted++;
       }
     }
   }
   CHECK(evicted > 0, "test should force evictions (got %d)", evicted);
   CHECK(live_rescaled == 0, "list re-sent every frame was scaled again %d times", live_rescaled);
+}
+
+/* dev2 regression (LocoRoco): libGu's init list sets offset 0; a center
+ * scaled afterwards must not depend on it. */
+static void test_center_independent_of_offset(void) {
+  unsigned int out;
+  reset();
+  scaleScreenWord(table, 1, 0x08800000, word(GE_CMD_OFFSETX, 0), &out);
+  scaleScreenWord(table, 1, 0x08800004, word(GE_CMD_VIEWPORTXCENTER, f24(2048)), &out);
+  CHECK(f24ToFloat(out) == 2048.0f, "center after offset 0 -> %f", f24ToFloat(out));
 }
 
 int main(void) {
@@ -187,6 +193,7 @@ int main(void) {
   test_resent_lists();
   test_table();
   test_lru();
+  test_center_independent_of_offset();
   if (failures) {
     printf("%d check(s) failed\n", failures);
     return 1;
