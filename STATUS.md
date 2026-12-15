@@ -2,15 +2,16 @@
 
 **Goal:** more PSP games at 960x544 in Adrenaline on the owner's Vita, by improving GePatch v0.2. Owner runs **Adrenaline 7**. Test games: Ridge Racers (UCES-00002), Killzone: Liberation (UCUS-98646, the .cso), LocoRoco (UCES-00304, a control game that worked on upstream).
 
-**Stage:** dev6 installed 2026-12-16 (game.txt: ge_patch_dev 1, ge_patch_up 0, ge_patch 0; VSH.TXT: ge_patch_dev 0). Awaiting the owner's Ridge Racers test.
+**Stage:** dev6 confirmed working (owner, 2026-12-16; log `../vita-logs/2026-12-16e`). Ridge Racers: attract movie plays, menus and race full screen at native resolution; only the incomplete car model remains, which original v0.2 has too. Killzone and LocoRoco unchanged (healthy). The log shows one `movie restore 15 regs` after the attract movie (psm 565, region/scissor 959x543, zbuf width 960).
 
-**Ridge Racers bisect (owner, 2026-12-16; logs `../vita-logs/2026-12-16c`, `-16d`):** original v0.2 binary = baseline (full screen, old glitches). Upstream v0.2 built with our GCC 15 = baseline, so the toolchain is cleared. dev5 R+□ = corner, R+△ = full screen (only the old incomplete-car glitch), □ = corner. **Culprit: the video fallback** (inherited from gepatch-movie, its `main.c:328`).
+**Cause and fix (confirmed):** GE registers persist across lists. The video fallback (from gepatch-movie, its `main.c:328`) skips patching during a movie and 1 s after, so Ridge Racers' pixel format and drawing region stayed at raw PSP values. dev6's `restoreGeState` re-sends the last patched words before the first list after the movie. Rejected alternatives: see the dev6 commit fe33f0b.
 
-**Cause (inferred from logs and screenshots, not yet confirmed on device):** GE registers persist from one list to the next. The fallback skips patching every list while a video plays, plus 1 s after. Ridge Racers re-sends its pixel format and drawing region around the attract video (it sends no screen commands per frame in 2D menus: `screen=0` in the stats), so after the video the GPU keeps the raw 5551 format and 480x272 clip. Everything after the first video is then clipped to the top-left quarter: dev3 screenshots `df-…011853` (race) and `gb-…011828` (menu, also colour-shifted). Upstream patches those lists.
+**Boot buttons (dev6):** L off · R upstream screen and no drop rules · □ no log · △ no video fallback · ○ video detect-only. On Adrenaline 8, R at launch boots BOOT.BIN and L skips all plugins, so move R mode to another button before upgrading.
 
-**dev6 fix:** patchGeList records the last patched word of every command. On the first sceGeListEnQueue after a skipped (video) list, `restoreGeState` enqueues a small list at `RENDER_LIST+0x400` re-sending the patched pixel format, fb/depth pointers and widths, region, scissor, viewport and offset. Logged as `movie restore N regs: …` (first 4 times). Rejected scanning the skipped lists read-only (17 rewrite sites and duplicated jump logic). Rejected patching during the video, because sprite-drawn videos would then land in the native buffer while the PSP buffer is shown. Boot buttons: L off · R upstream screen and no drop rules · □ no log · △ no video fallback · ○ video detected but never switched or skipped.
-
-**Next:** owner tests dev6 Ridge Racers, normal boot: menus after the attract video and a race. Full screen → confirm Killzone/LocoRoco unchanged, then re-check that intro videos still play. Still corner → ○ boot (if ○ fixes it, the skip causes it and the restore misses a register: check the `movie restore` line). Then: Killzone intro decoder, Killzone fps, XMB retest.
+**Next (decided by the owner):**
+1. Adrenaline upgrade question (owner asked 2026-12-16): the Vita runs FloW's v7.0 (param.sfo APP_VER 00.00; sce_module: adrenaline_kernel 3887 B, adrenaline_user 235890 B). Recommendation given: upgrade to isage v8.0.2 (Adrenaline.vpk 512,233 B) now that dev6 is a good checkpoint, back up sce_module first, then re-test the three games + XMB. Awaiting the owner's go. Impact: plugins.txt replaces game.txt/VSH.TXT (Recovery → Advanced → Import classic plugins), per-title-ID plugin lines, GePatch incompatible with Force High Memory, Pentazemin hooks mpegbase CSC itself (check for clashes with our movie hooks), R-button clash.
+2. Ridge Racers' incomplete car model (also in upstream v0.2): likely a render-target or depth issue (race logs show nopfb 5-19k per 5 s = draws dropped for ignored render targets, e.g. fb 088000/256 fmt 3, 15b500/256, 1fc000/64).
+3. Killzone intro decoder, Killzone fps, XMB retest.
 
 **Open threads:**
 - Ridge Racers off-screen pass: candidate dev3 = recognise display buffers (sceDisplaySetFrameBuf addresses) and drop draws to other 512-wide targets whose region is smaller than the screen. Rejected dropping all non-display targets: engines that draw the scene off-screen and composite it would go black.
@@ -24,4 +25,4 @@
 - Known gap: a game that copies an already-patched list to a new address gets it scaled twice.
 - Later steps: copy the frame only at sceDisplaySetFrameBuf when the game flips regularly; copy through-mode vertices instead of the in-place marker (fails for 10/20-byte layouts).
 
-**Updated:** 2026-12-16 (dev6 installed)
+**Updated:** 2026-12-16 (dev6 confirmed; v8 question open)
