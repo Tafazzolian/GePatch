@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev4"
+#define GEPATCH_DEV_VERSION "dev5"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -101,6 +101,10 @@ static SeenSet seen_screen, seen_framebuf, seen_fbtex, seen_tex, seen_xfer, seen
 // The video fallback and logging stay. For A/B tests without reinstalling.
 static int fixes_enabled = 1;
 static int upstream_screen = 0;
+// Bisect switches (dev5), buttons held at game boot:
+//   SQUARE   = no logging after the startup line (no file I/O in GE hooks)
+//   TRIANGLE = no video fallback (no MPEG hooks, display hook as upstream)
+static int video_fallback = 1;
 
 // Last framebuffer pixel format the game set (original, before rewrite).
 static u32 game_fb_format = GE_FORMAT_565;
@@ -1149,6 +1153,12 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
     previous_mode = native;
   }
 
+  if (!video_fallback) {
+    // Upstream v0.2 display hook.
+    copyFrameBuffer();
+    return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
+  }
+
   if (!native) {
     // Video playing or nothing drawn yet: let Adrenaline show the PSP buffer.
     *(volatile u32 *)DRAW_NATIVE = 0;
@@ -1252,9 +1262,16 @@ int module_start(SceSize args, void *argp) {
   // they survive because it never writes depth; the VRAM rule dropped them.
   if (sceKernelInitApitype() >= 0x200)
     fixes_enabled = 0;
-  log("GePatchDev %s loaded, apitype 0x%x, drop rules %s, screen %s\n", GEPATCH_DEV_VERSION,
-      sceKernelInitApitype(), fixes_enabled ? "on" : "off",
-      upstream_screen ? "UPSTREAM (R held)" : "scaled");
+  if (pad.Buttons & PSP_CTRL_TRIANGLE) {
+    video_fallback = 0;
+    native_frame_ready = 1; // never cleared without the MPEG hooks
+  }
+  log("GePatchDev %s loaded, apitype 0x%x, drop rules %s, screen %s, video fallback %s, logging %s\n",
+      GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
+      upstream_screen ? "UPSTREAM (R)" : "scaled", video_fallback ? "on" : "OFF (triangle)",
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "OFF after this line (square)" : "on");
+  if (pad.Buttons & PSP_CTRL_SQUARE)
+    log_lines_left = 0;
 
   _sceGeEdramGetAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE47E40E4);
   _sceGeEdramGetSize = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1F6752AD);
@@ -1274,10 +1291,12 @@ int module_start(SceSize args, void *argp) {
   _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
   patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufPatched);
 
-  previous_module_handler = sctrlHENSetStartModuleHandler(onModuleStart);
-  installVideoHooks("sceMpegbase_Driver");
-  installVideoHooks("sceMpegbase");
-  installVideoHooks("sceMpegbase_library");
+  if (video_fallback) {
+    previous_module_handler = sctrlHENSetStartModuleHandler(onModuleStart);
+    installVideoHooks("sceMpegbase_Driver");
+    installVideoHooks("sceMpegbase");
+    installVideoHooks("sceMpegbase_library");
+  }
 
   sceKernelDcacheWritebackInvalidateAll();
   sceKernelIcacheClearAll();

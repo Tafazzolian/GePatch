@@ -1,6 +1,10 @@
-# TODO: awaiting the owner's test (bisect build ge_patch_up, installed 2026-12-16)
+# TODO: awaiting the owner's test (dev5, installed 2026-12-16)
 
-The Vita now loads `ge_patch_up.prx`: the original GePatch v0.2 code, compiled with Claude's toolchain. No cutscene fix in this one.
+Turn FTP off and restart Adrenaline. In **Ridge Racers**, start a race each time, booting the game with these buttons held (keep them held until the game's first screen):
 
-1. **Ridge Racers, normal boot (no buttons):** start a race. Full screen like the original GePatch, or 1x in the top-left corner like the dev builds?
-2. Tell Claude the result. Claude switches game.txt back to the dev build (or to the next test build).
+1. **R + □**: full screen like the original, or 1x in the corner?
+2. **R + △**: same question.
+3. **□ only**: same question (this is the new scaled mode without logging).
+4. If both 1 and 2 are broken: **R + □ + △**.
+
+Report the result of each. FTP back on afterwards; Claude fetches the log.
