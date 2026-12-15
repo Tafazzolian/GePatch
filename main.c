@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev5"
+#define GEPATCH_DEV_VERSION "dev6"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -105,6 +105,8 @@ static int upstream_screen = 0;
 //   SQUARE   = no logging after the startup line (no file I/O in GE hooks)
 //   TRIANGLE = no video fallback (no MPEG hooks, display hook as upstream)
 static int video_fallback = 1;
+//   CIRCLE   = detect video but never switch the display (log only)
+static int video_switch = 1;
 
 // Last framebuffer pixel format the game set (original, before rewrite).
 static u32 game_fb_format = GE_FORMAT_565;
@@ -340,6 +342,14 @@ static int videoPlaybackActive(void) {
 }
 
 static void videoFrameConverted(void *address, int width) {
+  if (!video_switch) {
+    static int noted = 0;
+    if (!noted) {
+      noted = 1;
+      log("movie video seen, display switch OFF (circle) buf=%08x\n", (unsigned int)address);
+    }
+    return;
+  }
   if (!video_active)
     log("movie video-begin buf=%08x width=%d\n", (unsigned int)address, width);
   video_last_frame = sceKernelGetSystemTimeLow();
@@ -478,9 +488,59 @@ void AdvanceVerts(int count, int vertex_size) {
   }
 }
 
+// ---- GE state restore after a video (dev6) ----
+// GE registers persist from one list to the next. While a video plays,
+// lists are not patched, so state the game sets then keeps its raw PSP
+// value afterwards. Ridge Racers re-sends its pixel format and drawing
+// region around the attract video and not again: everything after it was
+// clipped to 480x272 (top-left quarter) in 5551. Upstream patches those
+// lists. Fix: remember the last patched word of every command, and in
+// front of the first list after the video re-send the registers
+// patchGeList rewrites.
+static const u8 restore_cmds[] = {
+  GE_CMD_FRAMEBUFPIXFORMAT, GE_CMD_FRAMEBUFPTR, GE_CMD_FRAMEBUFWIDTH,
+  GE_CMD_ZBUFPTR, GE_CMD_ZBUFWIDTH, GE_CMD_REGION1, GE_CMD_REGION2,
+  GE_CMD_SCISSOR1, GE_CMD_SCISSOR2, GE_CMD_VIEWPORTXSCALE, GE_CMD_VIEWPORTYSCALE,
+  GE_CMD_VIEWPORTXCENTER, GE_CMD_VIEWPORTYCENTER, GE_CMD_OFFSETX, GE_CMD_OFFSETY,
+};
+int (* _sceGeListEnQueue)(const void *list, void *stall, int cbid, PspGeListArgs *arg);
+static u32 last_patched_word[256]; // 0 = never seen (cmd byte is in the word)
+static volatile int restore_pending = 0;
+#define RESTORE_LIST (RENDER_LIST + 0x400)
+
+static void restoreGeState(void) {
+  static int restores_logged = 0;
+  u32 *out = (u32 *)(RESTORE_LIST | 0xA0000000);
+  unsigned int i;
+  int n = 0;
+
+  restore_pending = 0;
+  if (!_sceGeListEnQueue)
+    return;
+  for (i = 0; i < sizeof(restore_cmds); i++) {
+    u32 word = last_patched_word[restore_cmds[i]];
+    if (word)
+      out[n++] = word;
+  }
+  if (restores_logged < 4) {
+    restores_logged++;
+    log("movie restore %d regs: psm=%08x region2=%08x scissor2=%08x zbufw=%08x\n", n,
+        (unsigned int)last_patched_word[GE_CMD_FRAMEBUFPIXFORMAT],
+        (unsigned int)last_patched_word[GE_CMD_REGION2],
+        (unsigned int)last_patched_word[GE_CMD_SCISSOR2],
+        (unsigned int)last_patched_word[GE_CMD_ZBUFWIDTH]);
+  }
+  if (!n)
+    return;
+  out[n++] = GE_CMD_FINISH << 24;
+  out[n++] = GE_CMD_END << 24;
+  _sceGeListEnQueue((void *)RESTORE_LIST, NULL, -1, NULL);
+}
+
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
 void patchGeList(u32 *list, u32 *stall) {
   if (videoPlaybackActive()) {
+    restore_pending = 1;
     sceKernelDcacheWritebackInvalidateAll();
     return;
   }
@@ -497,6 +557,7 @@ void patchGeList(u32 *list, u32 *stall) {
     // if (checkAddress((u32)list) < 0)
       // goto finish;
 
+    u32 *current = list;
     u32 op = *list;
     u32 cmd = op >> 24;
     u32 data = op & 0xffffff;
@@ -867,6 +928,7 @@ exit_loop:
             state.ignore_framebuf = 0;
           } else {
             *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0;
+            last_patched_word[GE_CMD_FRAMEBUFWIDTH] = *state.framebufwidth_addr;
             state.ignore_framebuf = 1;
           }
 
@@ -997,6 +1059,9 @@ exit_loop:
       default:
         break;
     }
+
+    if (list == current) // jumps move list; their target may be invalid
+      last_patched_word[cmd] = *current;
   }
 
 finish:
@@ -1007,7 +1072,6 @@ void *(* _sceGeEdramGetAddr)(void);
 unsigned int *(* _sceGeEdramGetSize)(void);
 int (* _sceGeGetList)(int qid, void *list, int *flag);
 int (* _sceGeListUpdateStallAddr)(int qid, void *stall);
-int (* _sceGeListEnQueue)(const void *list, void *stall, int cbid, PspGeListArgs *arg);
 int (* _sceGeListEnQueueHead)(const void *list, void *stall, int cbid, PspGeListArgs *arg);
 
 int (* _sceDisplaySetFrameBuf)(void *topaddr, int bufferwidth, int pixelformat, int sync);
@@ -1060,6 +1124,8 @@ int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListAr
   patch_clock++;
   if (state.has_draws)
     copyFrameBuffer();
+  if (restore_pending && !videoPlaybackActive())
+    restoreGeState();
   resetGeState();
   patchGeList((u32 *)((u32)list & 0x0fffffff), (u32 *)((u32)stall & 0x0fffffff));
   return _sceGeListEnQueue(list, stall, cbid, arg);
@@ -1266,10 +1332,13 @@ int module_start(SceSize args, void *argp) {
     video_fallback = 0;
     native_frame_ready = 1; // never cleared without the MPEG hooks
   }
-  log("GePatchDev %s loaded, apitype 0x%x, drop rules %s, screen %s, video fallback %s, logging %s\n",
+  if (pad.Buttons & PSP_CTRL_CIRCLE)
+    video_switch = 0;
+  log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log %s\n",
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
-      upstream_screen ? "UPSTREAM (R)" : "scaled", video_fallback ? "on" : "OFF (triangle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "OFF after this line (square)" : "on");
+      upstream_screen ? "upstream(R)" : "scaled",
+      !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on");
   if (pad.Buttons & PSP_CTRL_SQUARE)
     log_lines_left = 0;
 

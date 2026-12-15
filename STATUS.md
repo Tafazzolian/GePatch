@@ -2,20 +2,15 @@
 
 **Goal:** more PSP games at 960x544 in Adrenaline on the owner's Vita, by improving GePatch v0.2. Owner runs **Adrenaline 7**. Test games: Ridge Racers (UCES-00002), Killzone: Liberation (UCUS-98646, the .cso), LocoRoco (UCES-00304, a control game that worked on upstream).
 
-**Stage:** bisecting Ridge Racers inside dev5 (installed 2026-12-16; game.txt: ge_patch_dev 1, ge_patch_up 0, ge_patch 0; VSH.TXT: ge_patch_dev 0).
+**Stage:** dev6 installed 2026-12-16 (game.txt: ge_patch_dev 1, ge_patch_up 0, ge_patch 0; VSH.TXT: ge_patch_dev 0). Awaiting the owner's Ridge Racers test.
 
-**Bisect so far:**
-- Owner's original v0.2 binary: race full screen at 2x with the old glitches (baseline).
-- `ge_patch_up` = upstream v0.2 source built with our GCC 15.2 (worktree `../GePatch-upstream-build`, branch `upstream-gcc15`): **same as baseline** (owner, 2026-12-16). So the toolchain is not the cause.
-- dev3/dev4 in normal mode and in R mode (upstream screen handling, no drop rules): the race renders 1x in the top-left quarter. So the cause is something dev keeps in R mode: log I/O inside GE hooks (prime suspect: dev2 froze at race start during a burst of ~100 texture log lines), the video fallback (MPEG hooks, native_frame_ready gating, display hook), or the small extras (stats, module-start handler, 68 KB .bss).
+**Ridge Racers bisect (owner, 2026-12-16; logs `../vita-logs/2026-12-16c`, `-16d`):** original v0.2 binary = baseline (full screen, old glitches). Upstream v0.2 built with our GCC 15 = baseline, so the toolchain is cleared. dev5 R+□ = corner, R+△ = full screen (only the old incomplete-car glitch), □ = corner. **Culprit: the video fallback** (inherited from gepatch-movie, its `main.c:328`).
 
-**dev5 bisect buttons (held at game boot, combinable):** L = plugin off · R = upstream screen + no drop rules · □ = no logging after the startup line · △ = no video fallback (no MPEG hooks, upstream display hook). The startup log line records the mode.
+**Cause (inferred from logs and screenshots, not yet confirmed on device):** GE registers persist from one list to the next. The fallback skips patching every list while a video plays, plus 1 s after. Ridge Racers re-sends its pixel format and drawing region around the attract video (it sends no screen commands per frame in 2D menus: `screen=0` in the stats), so after the video the GPU keeps the raw 5551 format and 480x272 clip. Everything after the first video is then clipped to the top-left quarter: dev3 screenshots `df-…011853` (race) and `gb-…011828` (menu, also colour-shifted). Upstream patches those lists.
 
-**Next:** owner runs Ridge Racers races: (1) R+□, (2) R+△, (3) □ alone. Interpretation:
-- R+□ fixes it → logging. Move the log out of the GE hooks: an in-memory ring buffer flushed from the display hook, or a low-priority thread.
-- R+△ fixes it → the video fallback. Find which part (gating vs hooks).
-- Neither fixes it → R+□+△; if that's still broken, it's the extras or structure (compare against ge_patch_up).
-- □ alone shows whether the scaled viewport mode works for Ridge Racers once the culprit is gone.
+**dev6 fix:** patchGeList records the last patched word of every command. On the first sceGeListEnQueue after a skipped (video) list, `restoreGeState` enqueues a small list at `RENDER_LIST+0x400` re-sending the patched pixel format, fb/depth pointers and widths, region, scissor, viewport and offset. Logged as `movie restore N regs: …` (first 4 times). Rejected scanning the skipped lists read-only (17 rewrite sites and duplicated jump logic). Rejected patching during the video, because sprite-drawn videos would then land in the native buffer while the PSP buffer is shown. Boot buttons: L off · R upstream screen and no drop rules · □ no log · △ no video fallback · ○ video detected but never switched or skipped.
+
+**Next:** owner tests dev6 Ridge Racers, normal boot: menus after the attract video and a race. Full screen → confirm Killzone/LocoRoco unchanged, then re-check that intro videos still play. Still corner → ○ boot (if ○ fixes it, the skip causes it and the restore misses a register: check the `movie restore` line). Then: Killzone intro decoder, Killzone fps, XMB retest.
 
 **Open threads:**
 - Ridge Racers off-screen pass: candidate dev3 = recognise display buffers (sceDisplaySetFrameBuf addresses) and drop draws to other 512-wide targets whose region is smaller than the screen. Rejected dropping all non-display targets: engines that draw the scene off-screen and composite it would go black.
@@ -29,4 +24,4 @@
 - Known gap: a game that copies an already-patched list to a new address gets it scaled twice.
 - Later steps: copy the frame only at sceDisplaySetFrameBuf when the game flips regularly; copy through-mode vertices instead of the in-place marker (fails for 10/20-byte layouts).
 
-**Updated:** 2026-12-16 (after the ge_patch_up test)
+**Updated:** 2026-12-16 (dev6 installed)
