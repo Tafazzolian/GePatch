@@ -1,0 +1,19 @@
+# GePatch dev fork: agent notes
+
+Personal hobby fork of TheOfficialFloW/GePatch (GPL v2) for the owner's PS Vita (Adrenaline). Global rules: `~/Documents/Personal/AGENTS.md`. No HQ/INBOX notes for this one (owner's decision for home-folder side tasks).
+
+- `master` = upstream v0.2 + "Add button bypass" (untouched). Work happens on `dev`; `git diff master` is the whole change. No remote of our own yet: commit, don't push.
+- Neighbours in `~/Documents/Personal/gepatch/`: `gepatch-movie/` (cutscene fork, ported here), `Adrenaline/` (isage's v8, for reference: it reads `DRAW_NATIVE` and shows `0x0A400000`).
+
+## Build and test
+- `./build.sh`: runs `make test` (host unit tests for `scale.h`), then builds `ge_patch_dev.prx` with native PSPDEV (`psp-config` on PATH, `$PSPDEV`, or `~/Documents/Personal/shared/toolchain/pspdev`), else Docker with the pinned amd64 image.
+- PSPDEV gets `systemctrl.h` and `-lpspsystemctrl_kernel` from its `psp-cfw-sdk` package (ARK's SDK): `sctrlHENPatchSyscall(void *, void *)`, `sctrlHENFindFunction` (aliased to `FindProc`).
+- Nothing can be tested off the device. The owner installs the .prx on the Vita and sends back `ux0:pspemu/ge_patch_dev.txt` plus photos.
+
+## Memory map (PSP RAM; "Force high memory layout" must be off)
+`0x0A000000` fake VRAM (4 MB, handed to the game) · `0x0A400000` native display buffer (Adrenaline reads it) · `0x0A600000` unused (upstream VERTICES_BUFFER) · `0x0A700000` patch table, 384 KB · `0x0A800000` copy list.
+
+## Decisions
+- Viewport/offset/scissor/region are scaled ×2 (`scale.h`), not forced to full screen as upstream did, because forcing breaks split screen, letterboxing and 3D windows. Pivot 2048 keeps the libGu default unchanged from upstream's hardcoded values.
+- Re-sent lists: a table keyed by list address stores the word we wrote; if the address still holds it, the list wasn't rebuilt, so it isn't scaled again. Rejected address-only tracking because most games rebuild lists in the same buffers every frame. Rejected markers in spare bits because float24 viewport words have none, and Sony's GE emulator's handling of OFFSET bits 16-23 is unknown.
+- Logging is synchronous and capped (400 lines, first-seen values only, stats every 5 s, then every 60 s). Rejected a logging thread: it adds a thread to every game for little gain.

@@ -7,11 +7,22 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <pspinit.h>
+
 #include <systemctrl.h>
 
-#include "ge_constants.h"
+// The PSPDEV psp-cfw-sdk systemctrl.h names it sctrlHENFindFunction.
+#ifndef FindProc
+#define FindProc sctrlHENFindFunction
+#endif
 
-PSP_MODULE_INFO("GePatch", 0x1007, 1, 0);
+#include "ge_constants.h"
+#include "scale.h"
+
+// Development build: own module name, file name and log, so it can sit
+// next to the original ge_patch.prx (enable only one of them).
+PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
+#define GEPATCH_DEV_VERSION "dev1"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -22,24 +33,25 @@ PSP_MODULE_INFO("GePatch", 0x1007, 1, 0);
 
 #define FAKE_VRAM 0x0A000000
 #define DISPLAY_BUFFER 0x0A400000
-#define VERTICES_BUFFER 0x0A600000
+#define VERTICES_BUFFER 0x0A600000 // still unused; PATCH_TABLE uses its upper half
+#define PATCH_TABLE ((PatchEntry *)0x0A700000) // 32768 * 12 bytes = 384 KB
 #define RENDER_LIST 0x0A800000
 
 #define VRAM_DRAW_BUFFER_OFFSET 0x04000000
 #define VRAM_DEPTH_BUFFER_OFFSET 0x04100000
 #define VRAM_1KB 0x041ff000
 
-#define log(...) \
-{ \
-  char msg[256]; \
-  sprintf(msg,__VA_ARGS__); \
-  logmsg(msg); \
-}
+// Every line opens, appends and closes the file, so lines are capped per
+// session to keep memory-card writes out of most frames.
+#define LOG_PATH "ms0:/ge_patch_dev.txt"
+#define LOG_MAX_LINES 400
 
-void logmsg(char *msg) {
+static int log_lines_left = LOG_MAX_LINES;
+
+void logmsg(const char *msg) {
   int k1 = pspSdkSetK1(0);
 
-  SceUID fd = sceIoOpen("ms0:/ge_patch.txt", PSP_O_WRONLY | PSP_O_CREAT, 0777);
+  SceUID fd = sceIoOpen(LOG_PATH, PSP_O_WRONLY | PSP_O_CREAT, 0777);
   if (fd >= 0) {
     sceIoLseek(fd, 0, PSP_SEEK_END);
     sceIoWrite(fd, msg, strlen(msg));
@@ -49,6 +61,59 @@ void logmsg(char *msg) {
   pspSdkSetK1(k1);
 }
 
+#define log(...) \
+do { \
+  if (log_lines_left > 0) { \
+    char msg[160]; \
+    log_lines_left--; \
+    snprintf(msg, sizeof(msg), __VA_ARGS__); \
+    logmsg(msg); \
+    if (log_lines_left == 0) \
+      logmsg("log line limit reached\n"); \
+  } \
+} while (0)
+
+// Log a value only the first time it is seen (bounded set per kind).
+#define SEEN_MAX 48
+typedef struct {
+  u32 value[SEEN_MAX];
+  u32 count;
+  u32 dropped;
+} SeenSet;
+
+static int firstSeen(SeenSet *set, u32 value) {
+  u32 i;
+  for (i = 0; i < set->count; i++) {
+    if (set->value[i] == value)
+      return 0;
+  }
+  if (set->count < SEEN_MAX) {
+    set->value[set->count++] = value;
+    return 1;
+  }
+  set->dropped++;
+  return 0;
+}
+
+static SeenSet seen_screen, seen_framebuf, seen_fbtex;
+
+// Counters for the periodic "stats" line; reset after each report.
+static struct {
+  u32 lists;      // sceGeListEnQueue calls
+  u32 heads;      // sceGeListEnQueueHead calls
+  u32 stalls;     // stall updates that were patched
+  u32 prims;      // PRIM/BEZIER/SPLINE seen
+  u32 nop_fb;     // draws dropped: render target width not 512/960
+  u32 nop_tex;    // draws dropped: texture is another render target
+  u32 through;    // through-mode (2D) PRIMs, vertices doubled in place
+  u32 screen;     // viewport/offset/scissor/region words scaled
+  u32 resent;     // ...left alone because the list was re-sent unchanged
+  u32 evict;      // patch-table evictions (risk of double scaling)
+  u32 copies;     // native frame copies queued
+  u32 flips;      // sceDisplaySetFrameBuf calls
+  u32 overflow;   // CALL stack overflows (sub-list skipped)
+} stats;
+
 int checkAddress(u32 addr) {
   addr &= 0x0fffffff;
   if (addr >= 0x08400000 && addr < 0x0A400000)
@@ -57,7 +122,7 @@ int checkAddress(u32 addr) {
     // log("vram address: %08x\n", addr);
     return -1;
   }
-  log("invalid address: %08x\n", addr);
+  log("invalid address: %08x\n", (unsigned int)addr);
   return -1;
 }
 
@@ -226,6 +291,64 @@ typedef struct {
 
 static GeState state;
 
+// ---- Video fallback (ported from Startupingarage/gepatch-movie 1.0.0) ----
+// Sony's MPEG colour conversion writes video frames into the game's PSP-res
+// framebuffer, which GePatch never shows. While frames are converted, show
+// Adrenaline's normal PSP framebuffer and stop rewriting lists; after one
+// second without a converted frame, native rendering resumes.
+
+static volatile int native_frame_ready = 0;
+static volatile int video_active = 0;
+static volatile unsigned int video_last_frame = 0;
+
+static int videoPlaybackActive(void) {
+  // Only the hooked MPEG colour-conversion calls are detected; other codecs
+  // (software decoders, PMF players drawing with the GE) are not.
+  if (video_active && (unsigned int)(sceKernelGetSystemTimeLow() - video_last_frame) >= 1000000U) {
+    video_active = 0;
+    log("movie video-idle\n");
+  }
+  return video_active;
+}
+
+static void videoFrameConverted(void *address, int width) {
+  if (!video_active)
+    log("movie video-begin buf=%08x width=%d\n", (unsigned int)address, width);
+  video_last_frame = sceKernelGetSystemTimeLow();
+  video_active = 1;
+  native_frame_ready = 0;
+  *(volatile u32 *)DRAW_NATIVE = 0;
+}
+
+// ---- Screen-space scaling (viewport, offset, scissor, region) ----
+
+// The game's latest screen offset per axis, in 1/16 pixel. Kept across
+// lists because games often set it once in a different list.
+static unsigned int game_offset16[2] = { (2048 - PSP_W / 2) << 4, (2048 - PSP_H / 2) << 4 };
+
+static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
+  unsigned int word = *list;
+  unsigned int new_word;
+  int result = scaleScreenWord(PATCH_TABLE, (u32)list, word, game_offset16, &new_word);
+
+  if (result == SCREEN_RESENT) {
+    stats.resent++;
+    return;
+  }
+
+  *list = new_word;
+  stats.screen++;
+  if (result == SCREEN_EVICTED)
+    stats.evict++;
+
+  if (firstSeen(&seen_screen, word)) {
+    int unusual = (cmd == GE_CMD_OFFSETX || cmd == GE_CMD_OFFSETY) &&
+                  scalePivot16(data & 0xffff, cmd == GE_CMD_OFFSETX ? PSP_W : PSP_H) != 2048 * 16;
+    log("screen cmd=%02x %06x -> %06x%s\n", (unsigned int)cmd, (unsigned int)data,
+        (unsigned int)(new_word & 0xffffff), unusual ? " (unusual offset, kept)" : "");
+  }
+}
+
 void resetGeState() {
   memset(&state, 0, sizeof(GeState));
 }
@@ -282,6 +405,11 @@ void AdvanceVerts(int count, int vertex_size) {
 
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
 void patchGeList(u32 *list, u32 *stall) {
+  if (videoPlaybackActive()) {
+    sceKernelDcacheWritebackInvalidateAll();
+    return;
+  }
+
   union {
     float f;
     unsigned int i;
@@ -355,6 +483,8 @@ void patchGeList(u32 *list, u32 *stall) {
         stack_entry->offset = state.offset;
         if (push(stack_entry) == 0) {
           list = (u32 *)(state.address - 4);
+        } else {
+          stats.overflow++;
         }
         break;
 
@@ -452,11 +582,18 @@ void patchGeList(u32 *list, u32 *stall) {
       case GE_CMD_SPLINE:
       {
         state.has_draws = 1;
+        stats.prims++;
 
         if (state.ignore_framebuf || (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
+          if (state.ignore_framebuf)
+            stats.nop_fb++;
+          else
+            stats.nop_tex++;
           *list = 0;
           break;
         }
+
+        native_frame_ready = 1;
 
         if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH) {
           u8 num_points_u = data & 0xff;
@@ -496,13 +633,24 @@ void patchGeList(u32 *list, u32 *stall) {
 
         // Dragon Ball Z Tenkaichi Tag Team uses the same GE list again,
         // therefore NOPing it makes character invisible.
+        stats.prims++;
+
         if (state.ignore_framebuf || (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
+          if (state.ignore_framebuf)
+            stats.nop_fb++;
+          else
+            stats.nop_tex++;
           *list = 0;
           break;
         }
 
+        if (data & 0xffff)
+          native_frame_ready = 1;
+
         if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH) {
           u16 count = data & 0xffff;
+
+          stats.through++;
 
           u8 vertex_size = 0, pos_off = 0, visit_off = 0;
           getVertexInfo(state.vertex_type, &vertex_size, &pos_off, &visit_off);
@@ -642,6 +790,13 @@ exit_loop:
             state.ignore_framebuf = 1;
           }
 
+          // A re-sent list shows ptr 0 here (already rewritten); see STATUS.md.
+          if (firstSeen(&seen_framebuf, (state.framebufptr & 0xffffff) ^ (pitch << 20)))
+            log("framebuf ptr=%06x width=%u fmt=%u %s\n",
+                (unsigned int)(state.framebufptr & 0xffffff), (unsigned int)pitch,
+                (unsigned int)(state.ge_cmd[GE_CMD_FRAMEBUFPIXFORMAT] & 3),
+                state.ignore_framebuf ? "IGNORED" : "drawn");
+
           insertFramebuf(state.framebuf);
 
           state.framebufptr = 0;
@@ -689,6 +844,8 @@ exit_loop:
           u32 texaddr = ((state.texbufwidth[index] & 0x0f0000) << 8) | (state.texbufptr[index] & 0xffffff);
           if (texaddr != state.framebuf && findFramebuf(texaddr) >= 0) {
             state.ignore_texture = 1;
+            if (firstSeen(&seen_fbtex, texaddr))
+              log("texture %08x is a render target: its draws are dropped\n", (unsigned int)texaddr);
           } else {
             state.ignore_texture = 0;
           }
@@ -700,37 +857,19 @@ exit_loop:
         break;
       }
 
+      // Scale the game's own viewport, offset, scissor and region by 2
+      // instead of forcing full screen; see scale.h.
       case GE_CMD_VIEWPORTXSCALE:
-        t.f = ((data << 8) >> 31) ? -(WIDTH / 2) : (WIDTH / 2);
-        *list = (cmd << 24) | (t.i >> 8);
-        break;
-
       case GE_CMD_VIEWPORTYSCALE:
-        t.f = ((data << 8) >> 31) ? -(HEIGHT / 2) : (HEIGHT / 2);
-        *list = (cmd << 24) | (t.i >> 8);
-        break;
-
       case GE_CMD_VIEWPORTXCENTER:
-        t.f = 2048;
-        *list = (cmd << 24) | (t.i >> 8);
-        break;
-
       case GE_CMD_VIEWPORTYCENTER:
-        t.f = 2048;
-        *list = (cmd << 24) | (t.i >> 8);
-        break;
-
       case GE_CMD_OFFSETX:
-        *list = (cmd << 24) | ((2048 - (WIDTH / 2)) << 4);
-        break;
-
       case GE_CMD_OFFSETY:
-        *list = (cmd << 24) | ((2048 - (HEIGHT / 2)) << 4);
-        break;
-
+      case GE_CMD_REGION1:
       case GE_CMD_REGION2:
+      case GE_CMD_SCISSOR1:
       case GE_CMD_SCISSOR2:
-        *list = (cmd << 24) | ((HEIGHT - 1) << 10) | (WIDTH - 1);
+        patchScreenCommand(list, cmd, data);
         break;
 
       default:
@@ -760,6 +899,10 @@ unsigned int sceGeEdramGetSizePatched(void) {
 }
 
 void copyFrameBuffer() {
+  if (videoPlaybackActive() || !native_frame_ready || !_sceGeListEnQueue)
+    return;
+
+  stats.copies++;
   *(u32 *)DRAW_NATIVE = 1;
 
   // memcpy((void *)DISPLAY_BUFFER, (void *)VRAM_DRAW_BUFFER_OFFSET, 960*544*2);
@@ -774,13 +917,14 @@ void copyFrameBuffer() {
 int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
   int k1 = pspSdkSetK1(0);
   char info[64];
-  if (_sceGeGetList(qid, info, NULL) == 0) {
+  if (_sceGeGetList && _sceGeGetList(qid, info, NULL) == 0) {
     u16 state = *(u16 *)(info + 0x08);
     if (state != 3) { // completed
       void *list = *(void **)(info + 0x18); // previous stall
       if (!list)
         list = *(void **)(info + 0x14); // list
       if (((u32)list & 0x0fffffff) < ((u32)stall & 0x0fffffff)) {
+        stats.stalls++;
         patchGeList((u32 *)((u32)list & 0x0fffffff), (u32 *)((u32)stall & 0x0fffffff));
       }
     }
@@ -790,6 +934,7 @@ int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
 }
 
 int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+  stats.lists++;
   if (state.has_draws)
     copyFrameBuffer();
   resetGeState();
@@ -798,21 +943,182 @@ int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListAr
 }
 
 int sceGeListEnQueueHeadPatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+  stats.heads++;
   resetGeState();
   patchGeList((u32 *)((u32)list & 0x0fffffff), (u32 *)((u32)stall & 0x0fffffff));
   return _sceGeListEnQueueHead(list, stall, cbid, arg);
 }
 
+// Game ID for the log: the disc ID from UMD_DATA.BIN (ISO/UMD) plus the boot
+// file (shows the PSN title folder for EBOOT.PBP games).
+static void logGameInfo(void) {
+  char id[11];
+  int i, k1;
+  SceUID fd;
+  char *init;
+
+  memset(id, 0, sizeof(id));
+  k1 = pspSdkSetK1(0);
+  fd = sceIoOpen("disc0:/UMD_DATA.BIN", PSP_O_RDONLY, 0);
+  if (fd >= 0) {
+    sceIoRead(fd, id, 10);
+    sceIoClose(fd);
+  }
+  init = sceKernelInitFileName();
+  pspSdkSetK1(k1);
+
+  for (i = 0; i < 10; i++) {
+    if (id[i] == '|' || id[i] < 0x20 || id[i] > 0x7e) {
+      id[i] = 0;
+      break;
+    }
+  }
+
+  log("game id=%s apitype=0x%x boot=%s\n", id[0] ? id : "?", sceKernelInitApitype(),
+      init ? init : "?");
+}
+
+// One "stats" line every 5 s for the first minute, then every 60 s.
+static void reportStats(void) {
+  static u32 last_report = 0;
+  static int reports = 0;
+  u32 now = sceKernelGetSystemTimeLow();
+  u32 period = reports < 12 ? 5000000U : 60000000U;
+
+  if (last_report == 0) {
+    last_report = now;
+    return;
+  }
+  if ((u32)(now - last_report) < period)
+    return;
+
+  log("stats %us lists=%u heads=%u stalls=%u prims=%u nopfb=%u noptex=%u 2d=%u "
+      "screen=%u resent=%u evict=%u copies=%u flips=%u ovf=%u video=%d\n",
+      (unsigned int)((now - last_report) / 1000000U), (unsigned int)stats.lists,
+      (unsigned int)stats.heads, (unsigned int)stats.stalls, (unsigned int)stats.prims,
+      (unsigned int)stats.nop_fb, (unsigned int)stats.nop_tex, (unsigned int)stats.through,
+      (unsigned int)stats.screen, (unsigned int)stats.resent, (unsigned int)stats.evict,
+      (unsigned int)stats.copies, (unsigned int)stats.flips, (unsigned int)stats.overflow,
+      video_active);
+
+  memset(&stats, 0, sizeof(stats));
+  last_report = now;
+  reports++;
+}
+
 int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat, int sync) {
+  static int game_logged = 0;
+  static int previous_mode = -1;
+  int native;
+
+  if (!game_logged) {
+    game_logged = 1;
+    logGameInfo();
+  }
+
+  stats.flips++;
+  reportStats();
+
+  native = topaddr && native_frame_ready && !videoPlaybackActive();
+  if (native != previous_mode) {
+    log("display %s buf=%08x width=%d fmt=%d\n", native ? "native" : "psp",
+        (unsigned int)topaddr, bufferwidth, pixelformat);
+    previous_mode = native;
+  }
+
+  if (!native) {
+    // Video playing or nothing drawn yet: let Adrenaline show the PSP buffer.
+    *(volatile u32 *)DRAW_NATIVE = 0;
+    return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
+  }
+
   copyFrameBuffer();
   return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
+}
+
+// ---- MPEG colour-conversion hooks (from gepatch-movie 1.0.0) ----
+
+static int (*original_csc_avc)(void *, void *, int, void *);
+static int (*original_csc_vme)(void *, void *, int, void *);
+static int (*original_csc_range)(void *, void *, void *, int, void *);
+static STMOD_HANDLER previous_module_handler;
+
+static int cscAvcPatched(void *rgb, void *rgb2, int width, void *yuv) {
+  int result = original_csc_avc(rgb, rgb2, width, yuv);
+  if (result >= 0)
+    videoFrameConverted(rgb, width);
+  return result;
+}
+
+static int cscVmePatched(void *rgb, void *rgb2, int width, void *yuv) {
+  int result = original_csc_vme(rgb, rgb2, width, yuv);
+  if (result >= 0)
+    videoFrameConverted(rgb, width);
+  return result;
+}
+
+static int cscRangePatched(void *rgb, void *rgb2, void *range, int width, void *yuv) {
+  int result = original_csc_range(rgb, rgb2, range, width, yuv);
+  if (result >= 0)
+    videoFrameConverted(rgb, width);
+  return result;
+}
+
+static void *findVideoFunction(const char *module, u32 nid) {
+  void *address = (void *)FindProc(module, "sceMpegbase", nid);
+  if (!address)
+    address = (void *)FindProc(module, "sceMpegbase_driver", nid);
+  return address;
+}
+
+static void installVideoHooks(const char *module) {
+  void *address = findVideoFunction(module, 0x91929A21); // sceMpegBaseCscAvc
+  if (address && address != (void *)original_csc_avc) {
+    original_csc_avc = address;
+    sctrlHENPatchSyscall(address, cscAvcPatched);
+    log("movie hook-avc %s %08x\n", module, (unsigned int)address);
+  }
+  address = findVideoFunction(module, 0xCE8EB837); // sceMpegBaseCscVme
+  if (address && address != (void *)original_csc_vme) {
+    original_csc_vme = address;
+    sctrlHENPatchSyscall(address, cscVmePatched);
+    log("movie hook-vme %s %08x\n", module, (unsigned int)address);
+  }
+  address = findVideoFunction(module, 0x304882E1); // sceMpegBaseCscAvcRange
+  if (address && address != (void *)original_csc_range) {
+    original_csc_range = address;
+    sctrlHENPatchSyscall(address, cscRangePatched);
+    log("movie hook-range %s %08x\n", module, (unsigned int)address);
+  }
+  sceKernelDcacheWritebackInvalidateAll();
+  sceKernelIcacheClearAll();
+}
+
+static int onModuleStart(SceModule *module) {
+  int result = previous_module_handler ? previous_module_handler(module) : 0;
+  if (strstr(module->modname, "Mpegbase") || strstr(module->modname, "mpegbase"))
+    installVideoHooks(module->modname);
+  return result;
+}
+
+static void patchSyscall(const char *name, void *original, void *replacement) {
+  if (original)
+    sctrlHENPatchSyscall(original, replacement);
+  else
+    log("hook MISSING %s (not patched)\n", name);
 }
 
 int module_start(SceSize args, void *argp) {
   SceCtrlData pad;
   sceCtrlPeekBufferPositive(&pad, 1);
-  if (pad.Buttons & PSP_CTRL_LTRIGGER)
+  if (pad.Buttons & PSP_CTRL_LTRIGGER) {
+    log("GePatchDev %s: L held, disabled for this boot\n", GEPATCH_DEV_VERSION);
     return 0;
+  }
+
+  log("GePatchDev %s loaded\n", GEPATCH_DEV_VERSION);
+
+  memset(PATCH_TABLE, 0, PATCH_TABLE_SIZE * sizeof(PatchEntry));
 
   _sceGeEdramGetAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE47E40E4);
   _sceGeEdramGetSize = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1F6752AD);
@@ -821,14 +1127,21 @@ int module_start(SceSize args, void *argp) {
   _sceGeListEnQueue = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xAB49E76A);
   _sceGeListEnQueueHead = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1C0D95A6);
 
-  sctrlHENPatchSyscall((u32)_sceGeEdramGetAddr, sceGeEdramGetAddrPatched);
-  sctrlHENPatchSyscall((u32)_sceGeEdramGetSize, sceGeEdramGetSizePatched);
-  sctrlHENPatchSyscall((u32)_sceGeListUpdateStallAddr, sceGeListUpdateStallAddrPatched);
-  sctrlHENPatchSyscall((u32)_sceGeListEnQueue, sceGeListEnQueuePatched);
-  sctrlHENPatchSyscall((u32)_sceGeListEnQueueHead, sceGeListEnQueueHeadPatched);
+  patchSyscall("sceGeEdramGetAddr", (void *)_sceGeEdramGetAddr, sceGeEdramGetAddrPatched);
+  patchSyscall("sceGeEdramGetSize", (void *)_sceGeEdramGetSize, sceGeEdramGetSizePatched);
+  patchSyscall("sceGeListUpdateStallAddr", (void *)_sceGeListUpdateStallAddr, sceGeListUpdateStallAddrPatched);
+  patchSyscall("sceGeListEnQueue", (void *)_sceGeListEnQueue, sceGeListEnQueuePatched);
+  patchSyscall("sceGeListEnQueueHead", (void *)_sceGeListEnQueueHead, sceGeListEnQueueHeadPatched);
+  if (!_sceGeGetList)
+    log("hook MISSING sceGeGetList (stall updates not patched)\n");
 
   _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
-  sctrlHENPatchSyscall((u32)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufPatched);
+  patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufPatched);
+
+  previous_module_handler = sctrlHENSetStartModuleHandler(onModuleStart);
+  installVideoHooks("sceMpegbase_Driver");
+  installVideoHooks("sceMpegbase");
+  installVideoHooks("sceMpegbase_library");
 
   sceKernelDcacheWritebackInvalidateAll();
   sceKernelIcacheClearAll();

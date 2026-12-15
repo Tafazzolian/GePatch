@@ -1,0 +1,215 @@
+/*
+ * Screen-space scaling for GePatch: viewport, screen offset, scissor and
+ * drawing region, plus the table that stops a re-sent display list from
+ * being scaled twice.
+ *
+ * Pure functions only (no PSP calls), so tests/test_scale.c can check them
+ * on any host.
+ */
+#ifndef GEPATCH_SCALE_H
+#define GEPATCH_SCALE_H
+
+#include "ge_constants.h"
+
+#ifndef PSP_W
+#define PSP_W 480
+#define PSP_H 272
+#endif
+
+/* The native buffer is exactly 2x the PSP screen. */
+#define NATIVE_W (PSP_W * 2)
+#define NATIVE_H (PSP_H * 2)
+
+/* ---- 24-bit GE floats: the top 24 bits of an IEEE single ---- */
+
+static inline float f24ToFloat(unsigned int data) {
+  union { unsigned int i; float f; } t;
+  t.i = (data & 0xffffff) << 8;
+  return t.f;
+}
+
+static inline unsigned int floatToF24(float f) {
+  union { unsigned int i; float f; } t;
+  t.f = f;
+  return t.i >> 8;
+}
+
+/*
+ * Pixel x on the PSP = xscale * ndc + xcenter - offsetx (drawing space is
+ * 0..4095, offset in 1/16 pixel). Doubling the result needs
+ *   scale' = 2*scale, center' = 2*center - K, offset' = 2*offset - K
+ * for one pivot K shared by center and offset. K = 2048 keeps the usual
+ * libGu setup (center 2048, offset 2048 - 240) centred in drawing space and
+ * makes center 2048 a fixed point. For an unusual offset where 2*offset-2048
+ * would leave drawing space, K = offset (offset kept, only center moves).
+ * `dim` is the PSP screen size on that axis (480 or 272).
+ */
+static inline int scalePivot16(unsigned int offset16, int dim) {
+  int scaled = 2 * (int)offset16 - 2048 * 16;
+  if (scaled >= 0 && scaled + 2 * dim * 16 <= 4096 * 16)
+    return 2048 * 16;
+  return (int)offset16;
+}
+
+static inline unsigned int scaleOffset16(unsigned int offset16, int dim) {
+  int v = 2 * (int)offset16 - scalePivot16(offset16, dim);
+  if (v < 0)
+    v = 0;
+  if (v > 0xffff)
+    v = 0xffff;
+  return (unsigned int)v;
+}
+
+static inline unsigned int scaleViewportScale(unsigned int data) {
+  return floatToF24(2.0f * f24ToFloat(data));
+}
+
+static inline unsigned int scaleViewportCenter(unsigned int data, unsigned int offset16, int dim) {
+  return floatToF24(2.0f * f24ToFloat(data) - (float)scalePivot16(offset16, dim) / 16.0f);
+}
+
+/*
+ * Scissor and region corners: x in bits 0-9, y in bits 10-19.
+ * Corner 1 (top-left, inclusive): 2x. Corner 2 (bottom-right, inclusive):
+ * 2x+1. Both clamp to the native buffer, so a full-screen corner stays put
+ * when it is scaled again.
+ */
+static inline unsigned int scaleCorner(unsigned int data, int far_corner) {
+  unsigned int x = data & 0x3ff;
+  unsigned int y = (data >> 10) & 0x3ff;
+  x = 2 * x + (far_corner ? 1 : 0);
+  y = 2 * y + (far_corner ? 1 : 0);
+  if (x > NATIVE_W - 1)
+    x = NATIVE_W - 1;
+  if (y > NATIVE_H - 1)
+    y = NATIVE_H - 1;
+  return (data & 0xf00000) | (y << 10) | x;
+}
+
+/* ---- Re-sent list detection ----
+ *
+ * Doubling is not idempotent, and games re-send lists: a static list CALLed
+ * every frame, or the same list enqueued again. The table remembers, per
+ * list address, the word we wrote and the game's original word. When the
+ * address still holds the word we wrote, the list was not rebuilt and is
+ * left alone. A rebuilt list holds the game's fresh word there, so it is
+ * scaled again. The address alone is not enough: most games rebuild lists
+ * in the same buffers every frame.
+ *
+ * Known gaps: a game that copies an already-patched list to a new address
+ * gets it scaled twice; a fresh word that equals our earlier output at the
+ * same address is left alone. An entry evicted while its list is still
+ * reused gets scaled twice (counted as "evict" in the log).
+ */
+typedef struct {
+  unsigned int addr;
+  unsigned int written;
+  unsigned int original;
+} PatchEntry;
+
+#define PATCH_TABLE_BITS 15
+#define PATCH_TABLE_SIZE (1u << PATCH_TABLE_BITS)
+#define PATCH_TABLE_MASK (PATCH_TABLE_SIZE - 1)
+#define PATCH_TABLE_PROBES 8
+
+static inline PatchEntry *patchLookup(PatchEntry *table, unsigned int addr) {
+  unsigned int h = (addr >> 2) & PATCH_TABLE_MASK;
+  unsigned int i;
+  for (i = 0; i < PATCH_TABLE_PROBES; i++) {
+    PatchEntry *e = &table[(h + i) & PATCH_TABLE_MASK];
+    if (e->addr == addr)
+      return e;
+    if (e->addr == 0)
+      return 0;
+  }
+  return 0;
+}
+
+/* Returns 1 when a live entry had to be evicted. Entries are never removed,
+ * so an empty slot ends a probe run and lookups stay correct. */
+static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int written, unsigned int original) {
+  unsigned int h = (addr >> 2) & PATCH_TABLE_MASK;
+  unsigned int i;
+  PatchEntry *e;
+  for (i = 0; i < PATCH_TABLE_PROBES; i++) {
+    e = &table[(h + i) & PATCH_TABLE_MASK];
+    if (e->addr == addr || e->addr == 0) {
+      e->addr = addr;
+      e->written = written;
+      e->original = original;
+      return 0;
+    }
+  }
+  e = &table[h];
+  e->addr = addr;
+  e->written = written;
+  e->original = original;
+  return 1;
+}
+
+/* ---- One screen-space command word ---- */
+
+#define SCREEN_RESENT 0  /* list re-sent unchanged: word left as is */
+#define SCREEN_SCALED 1
+#define SCREEN_EVICTED 2 /* scaled, but another entry was evicted */
+
+/*
+ * Scale the viewport/offset/region/scissor word found at list address
+ * `addr`. offset16[0..1] is the game's latest X/Y offset (1/16 pixel); it is
+ * updated from OFFSETX/OFFSETY words, including re-sent ones, and used for
+ * the viewport center. *out receives the word to store.
+ */
+static inline int scaleScreenWord(PatchEntry *table, unsigned int addr, unsigned int word,
+                                  unsigned int offset16[2], unsigned int *out) {
+  unsigned int cmd = word >> 24;
+  unsigned int data = word & 0xffffff;
+  unsigned int new_data;
+  PatchEntry *e = patchLookup(table, addr);
+
+  if (e && e->written == word) {
+    unsigned int orig = e->original & 0xffffff;
+    if (cmd == GE_CMD_OFFSETX)
+      offset16[0] = orig & 0xffff;
+    else if (cmd == GE_CMD_OFFSETY)
+      offset16[1] = orig & 0xffff;
+    *out = word;
+    return SCREEN_RESENT;
+  }
+
+  switch (cmd) {
+    case GE_CMD_VIEWPORTXSCALE:
+    case GE_CMD_VIEWPORTYSCALE:
+      new_data = scaleViewportScale(data);
+      break;
+    case GE_CMD_VIEWPORTXCENTER:
+      new_data = scaleViewportCenter(data, offset16[0], PSP_W);
+      break;
+    case GE_CMD_VIEWPORTYCENTER:
+      new_data = scaleViewportCenter(data, offset16[1], PSP_H);
+      break;
+    case GE_CMD_OFFSETX:
+      offset16[0] = data & 0xffff;
+      new_data = scaleOffset16(data & 0xffff, PSP_W);
+      break;
+    case GE_CMD_OFFSETY:
+      offset16[1] = data & 0xffff;
+      new_data = scaleOffset16(data & 0xffff, PSP_H);
+      break;
+    case GE_CMD_REGION1:
+    case GE_CMD_SCISSOR1:
+      new_data = scaleCorner(data, 0);
+      break;
+    case GE_CMD_REGION2:
+    case GE_CMD_SCISSOR2:
+      new_data = scaleCorner(data, 1);
+      break;
+    default:
+      *out = word;
+      return SCREEN_RESENT;
+  }
+
+  *out = (cmd << 24) | (new_data & 0xffffff);
+  return patchStore(table, addr, *out, word) ? SCREEN_EVICTED : SCREEN_SCALED;
+}
+
+#endif
