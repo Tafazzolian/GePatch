@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev3"
+#define GEPATCH_DEV_VERSION "dev4"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -96,9 +96,11 @@ static int firstSeen(SeenSet *set, u32 value) {
 
 static SeenSet seen_screen, seen_framebuf, seen_fbtex, seen_tex, seen_xfer, seen_display;
 
-// Drop rules: textures read from real VRAM, block transfers into real
-// VRAM. Hold R at game boot to turn them off (A/B without reinstalling).
+// Hold R at game boot for "upstream mode": viewport/offset/scissor/region
+// forced to full screen exactly as GePatch v0.2 did, and no drop rules.
+// The video fallback and logging stay. For A/B tests without reinstalling.
 static int fixes_enabled = 1;
+static int upstream_screen = 0;
 
 // Last framebuffer pixel format the game set (original, before rewrite).
 static u32 game_fb_format = GE_FORMAT_565;
@@ -351,8 +353,50 @@ static void videoFrameConverted(void *address, int width) {
 static PatchEntry patch_table[PATCH_TABLE_SIZE];
 static unsigned int patch_clock = 0; // +1 per enqueued list
 
+// GePatch v0.2's handling (upstream main.c:703-734): every pass full screen.
+static void upstreamScreenCommand(u32 *list, u32 cmd, u32 data) {
+  union {
+    float f;
+    unsigned int i;
+  } t;
+
+  switch (cmd) {
+    case GE_CMD_VIEWPORTXSCALE:
+      t.f = ((data << 8) >> 31) ? -(WIDTH / 2) : (WIDTH / 2);
+      *list = (cmd << 24) | (t.i >> 8);
+      break;
+    case GE_CMD_VIEWPORTYSCALE:
+      t.f = ((data << 8) >> 31) ? -(HEIGHT / 2) : (HEIGHT / 2);
+      *list = (cmd << 24) | (t.i >> 8);
+      break;
+    case GE_CMD_VIEWPORTXCENTER:
+    case GE_CMD_VIEWPORTYCENTER:
+      t.f = 2048;
+      *list = (cmd << 24) | (t.i >> 8);
+      break;
+    case GE_CMD_OFFSETX:
+      *list = (cmd << 24) | ((2048 - (WIDTH / 2)) << 4);
+      break;
+    case GE_CMD_OFFSETY:
+      *list = (cmd << 24) | ((2048 - (HEIGHT / 2)) << 4);
+      break;
+    case GE_CMD_REGION2:
+    case GE_CMD_SCISSOR2:
+      *list = (cmd << 24) | ((HEIGHT - 1) << 10) | (WIDTH - 1);
+      break;
+    default: // REGION1/SCISSOR1 untouched, as upstream
+      break;
+  }
+}
+
 static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
   unsigned int word = *list;
+
+  if (upstream_screen) {
+    upstreamScreenCommand(list, cmd, data);
+    return;
+  }
+
   unsigned int new_word;
   int result = scaleScreenWord(patch_table, patch_clock, (u32)list, word, &new_word);
 
@@ -1200,10 +1244,17 @@ int module_start(SceSize args, void *argp) {
     return 0;
   }
 
-  if (pad.Buttons & PSP_CTRL_RTRIGGER)
+  if (pad.Buttons & PSP_CTRL_RTRIGGER) {
     fixes_enabled = 0;
-  log("GePatchDev %s loaded, fixes %s\n", GEPATCH_DEV_VERSION,
-      fixes_enabled ? "on" : "OFF (R held)");
+    upstream_screen = 1;
+  }
+  // The XMB keeps its icons in real VRAM over GePatch's depth buffer, where
+  // they survive because it never writes depth; the VRAM rule dropped them.
+  if (sceKernelInitApitype() >= 0x200)
+    fixes_enabled = 0;
+  log("GePatchDev %s loaded, apitype 0x%x, drop rules %s, screen %s\n", GEPATCH_DEV_VERSION,
+      sceKernelInitApitype(), fixes_enabled ? "on" : "off",
+      upstream_screen ? "UPSTREAM (R held)" : "scaled");
 
   _sceGeEdramGetAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE47E40E4);
   _sceGeEdramGetSize = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1F6752AD);
