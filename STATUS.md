@@ -2,17 +2,14 @@
 
 **Goal:** more PSP games at 960x544 in Adrenaline on the owner's Vita, by improving GePatch v0.2. Owner runs **Adrenaline 7**. Test games: Ridge Racers (UCES-00002), Killzone: Liberation (UCUS-98646, the .cso), LocoRoco (UCES-00304, a control game that worked on upstream).
 
-**Stage:** dev4 installed on the Vita for games only (2026-12-16). VSH.TXT entry set back to 0 (dev3 broke the XMB). Waiting for the owner's test.
+**Stage:** bisecting Ridge Racers. The Vita runs `ge_patch_up.prx` = unmodified upstream v0.2 rebuilt with our PSPDEV (GCC 15.2); worktree `../GePatch-upstream-build`, branch `upstream-gcc15`. game.txt: ge_patch 0, ge_patch_dev 0, ge_patch_up 1. VSH.TXT: ge_patch_dev 0.
 
-**dev3 results (owner, 2026-12-16; log + screenshots in `../vita-logs/2026-12-16b/`):**
-- LocoRoco: fully fixed (fixed-pivot center).
-- Killzone: good in-game, "a bit low fps". No upstream baseline to compare: upstream was all noise.
-- Ridge Racers: the race renders at 1x into the top-left quarter (HUD too), with black and streaks elsewhere (shot `df-...011853`); no freeze this time. R held looked the same (R only turned off the drop rules then); L held (plugin off) runs fine at PSP res. Upstream (Dec 15) drew the race full screen at 2x. So the suspect is dev1's viewport/scissor scaling: upstream forced every pass to full screen.
-- XMB (dev3 in VSH): icons vanished (the VRAM rule dropped the XMB's icon textures at 0x0411xxxx, which sit over GePatch's depth buffer but survive because the XMB never writes depth); the wave was torn and colour-shifted. The XMB never calls the display hook each frame; frames reach the screen through the per-list copies.
+**dev4 results (owner, 2026-12-16; log in `../vita-logs/2026-12-16c/`):** Killzone, LocoRoco and the XMB (dev3 in VSH, before rollback) are healthy with dev4. Ridge Racers is still broken: the race renders 1x in the top-left quarter, **also in R/upstream mode**. Only L (plugin off) works. No video switching during the race (log). The owner's working `ge_patch.prx` (backup in `../vita-backup/2026-12-16/`) is genuine v0.2: L-bypass import, no DrawSync NID, 14,350 bytes. Our rebuild of the same source is 11,206 bytes.
 
-**Last change, dev4:** R held at game boot = "upstream mode" (forced full-screen viewport/offset/scissor/region exactly as v0.2, no drop rules; video fallback and log stay). Drop rules off automatically in the XMB (apitype >= 0x200).
-
-**Next:** owner runs Ridge Racers twice: normal, and with R held. If R fixes it, the scaling is the culprit: find the Ridge Racers pass that needs full screen. Candidates: a 1x composite or copy pass, or a pass whose list is re-sent with values the table mis-classifies. An option: per-game upstream mode by disc ID (UCES-00002). Then retest the XMB with dev4 (VSH.TXT entry back to 1) if the owner wants.
+**Next:** owner races in Ridge Racers with ge_patch_up.
+- **Broken** → the toolchain is the cause (GCC 15 codegen or UB in upstream code). Try `-O2 -fno-strict-aliasing`, then the gepatch-movie Docker digest (v20261001), then older flags; diff behaviour, then rebuild dev on the good settings.
+- **Works** → the cause is in the dev changes that remain in R mode: in-hook log I/O (timing), video gating (native_frame_ready), the module-start handler, extra stats. Bisect by switching them off (e.g. a dev build with logging compiled out).
+Restore after the test: game.txt ge_patch_up 0, ge_patch_dev 1.
 
 **Open threads:**
 - Ridge Racers off-screen pass: candidate dev3 = recognise display buffers (sceDisplaySetFrameBuf addresses) and drop draws to other 512-wide targets whose region is smaller than the screen. Rejected dropping all non-display targets: engines that draw the scene off-screen and composite it would go black.
@@ -26,4 +23,4 @@
 - Known gap: a game that copies an already-patched list to a new address gets it scaled twice.
 - Later steps: copy the frame only at sceDisplaySetFrameBuf when the game flips regularly; copy through-mode vertices instead of the in-place marker (fails for 10/20-byte layouts).
 
-**Updated:** 2026-12-16 (after dev3 test)
+**Updated:** 2026-12-16 (after dev4 test)
