@@ -11,9 +11,10 @@ Personal hobby fork of TheOfficialFloW/GePatch (GPL v2) for the owner's PS Vita 
 - Nothing can be tested off the device. The owner installs the .prx on the Vita and sends back `ux0:pspemu/ge_patch_dev.txt` plus photos.
 
 ## Memory map (PSP RAM; "Force high memory layout" must be off)
-`0x0A000000` fake VRAM (4 MB, handed to the game) · `0x0A400000` native display buffer (Adrenaline reads it) · `0x0A600000` unused (upstream VERTICES_BUFFER) · `0x0A700000` patch table, 384 KB · `0x0A800000` copy list.
+`0x0A000000` fake VRAM (4 MB, handed to the game) · `0x0A400000` native display buffer (Adrenaline reads it) · `0x0A600000` unused (upstream VERTICES_BUFFER) · `0x0A800000` copy list. None of it is allocated: upstream just writes there.
+- On isage's Adrenaline 8 that RAM is partition 11 (starts at `0x0A000000` with 24 MB user RAM). "Try Extra RAM" loads userland plugins at its bottom; Inferno's ISO cache and systemctrl's malloc allocate from its top. So other game plugins can collide with GePatch there; that's an upstream risk, not new. New state therefore goes in the module's own memory (the patch table is a 64 KB `.bss` array), never in that RAM.
 
 ## Decisions
 - Viewport/offset/scissor/region are scaled ×2 (`scale.h`), not forced to full screen as upstream did, because forcing breaks split screen, letterboxing and 3D windows. Pivot 2048 keeps the libGu default unchanged from upstream's hardcoded values.
-- Re-sent lists: a table keyed by list address stores the word we wrote; if the address still holds it, the list wasn't rebuilt, so it isn't scaled again. Rejected address-only tracking because most games rebuild lists in the same buffers every frame. Rejected markers in spare bits because float24 viewport words have none, and Sony's GE emulator's handling of OFFSET bits 16-23 is unknown.
+- Re-sent lists: a 4096-entry table (LRU eviction over 8 probes) keyed by list address stores the word we wrote; if the address still holds it, the list wasn't rebuilt, so it isn't scaled again. Rejected address-only tracking because most games rebuild lists in the same buffers every frame. Rejected markers in spare bits because float24 viewport words have none, and Sony's GE emulator's handling of OFFSET bits 16-23 is unknown.
 - Logging is synchronous and capped (400 lines, first-seen values only, stats every 5 s, then every 60 s). Rejected a logging thread: it adds a thread to every game for little gain.

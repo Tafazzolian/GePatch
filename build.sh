@@ -18,7 +18,7 @@ if ! command -v psp-config >/dev/null 2>&1; then
   if [ -n "${PSPDEV:-}" ] && [ -x "$PSPDEV/bin/psp-config" ]; then
     PATH="$PSPDEV/bin:$PATH"
   elif [ -x "$SHARED_PSPDEV/bin/psp-config" ]; then
-    PSPDEV="$SHARED_PSPDEV"
+    PSPDEV="$SHARED_PSPDEV"; export PSPDEV
     PATH="$PSPDEV/bin:$PATH"
   fi
   export PATH

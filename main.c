@@ -33,8 +33,7 @@ PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
 
 #define FAKE_VRAM 0x0A000000
 #define DISPLAY_BUFFER 0x0A400000
-#define VERTICES_BUFFER 0x0A600000 // still unused; PATCH_TABLE uses its upper half
-#define PATCH_TABLE ((PatchEntry *)0x0A700000) // 32768 * 12 bytes = 384 KB
+#define VERTICES_BUFFER 0x0A600000
 #define RENDER_LIST 0x0A800000
 
 #define VRAM_DRAW_BUFFER_OFFSET 0x04000000
@@ -326,10 +325,17 @@ static void videoFrameConverted(void *address, int width) {
 // lists because games often set it once in a different list.
 static unsigned int game_offset16[2] = { (2048 - PSP_W / 2) << 4, (2048 - PSP_H / 2) << 4 };
 
+// In the module's own (kernel) memory: 4096 * 16 bytes = 64 KB. Not in the
+// unallocated RAM above 0x0A000000 like GePatch's buffers, because on
+// Adrenaline 8 that RAM is partition 11, which Inferno's ISO cache and
+// systemctrl allocate from the top.
+static PatchEntry patch_table[PATCH_TABLE_SIZE];
+static unsigned int patch_clock = 0; // +1 per enqueued list
+
 static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
   unsigned int word = *list;
   unsigned int new_word;
-  int result = scaleScreenWord(PATCH_TABLE, (u32)list, word, game_offset16, &new_word);
+  int result = scaleScreenWord(patch_table, patch_clock, (u32)list, word, game_offset16, &new_word);
 
   if (result == SCREEN_RESENT) {
     stats.resent++;
@@ -935,6 +941,7 @@ int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
 
 int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
   stats.lists++;
+  patch_clock++;
   if (state.has_draws)
     copyFrameBuffer();
   resetGeState();
@@ -944,6 +951,7 @@ int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListAr
 
 int sceGeListEnQueueHeadPatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
   stats.heads++;
+  patch_clock++;
   resetGeState();
   patchGeList((u32 *)((u32)list & 0x0fffffff), (u32 *)((u32)stall & 0x0fffffff));
   return _sceGeListEnQueueHead(list, stall, cbid, arg);
@@ -1117,8 +1125,6 @@ int module_start(SceSize args, void *argp) {
   }
 
   log("GePatchDev %s loaded\n", GEPATCH_DEV_VERSION);
-
-  memset(PATCH_TABLE, 0, PATCH_TABLE_SIZE * sizeof(PatchEntry));
 
   _sceGeEdramGetAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE47E40E4);
   _sceGeEdramGetSize = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1F6752AD);

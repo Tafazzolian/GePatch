@@ -99,15 +99,18 @@ static inline unsigned int scaleCorner(unsigned int data, int far_corner) {
  * Known gaps: a game that copies an already-patched list to a new address
  * gets it scaled twice; a fresh word that equals our earlier output at the
  * same address is left alone. An entry evicted while its list is still
- * reused gets scaled twice (counted as "evict" in the log).
+ * reused gets scaled twice (counted as "evict" in the log); eviction takes
+ * the least recently used slot of the probe run, so a list re-sent every
+ * frame survives unless 8 other live entries share its slot run.
  */
 typedef struct {
   unsigned int addr;
   unsigned int written;
   unsigned int original;
+  unsigned int stamp; /* clock value of the last store or re-sent hit */
 } PatchEntry;
 
-#define PATCH_TABLE_BITS 15
+#define PATCH_TABLE_BITS 12
 #define PATCH_TABLE_SIZE (1u << PATCH_TABLE_BITS)
 #define PATCH_TABLE_MASK (PATCH_TABLE_SIZE - 1)
 #define PATCH_TABLE_PROBES 8
@@ -127,24 +130,31 @@ static inline PatchEntry *patchLookup(PatchEntry *table, unsigned int addr) {
 
 /* Returns 1 when a live entry had to be evicted. Entries are never removed,
  * so an empty slot ends a probe run and lookups stay correct. */
-static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int written, unsigned int original) {
+static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int written,
+                             unsigned int original, unsigned int clock) {
   unsigned int h = (addr >> 2) & PATCH_TABLE_MASK;
-  unsigned int i;
-  PatchEntry *e;
+  unsigned int i, age, oldest_age = 0;
+  PatchEntry *e, *victim = &table[h];
+  int evicted = 0;
   for (i = 0; i < PATCH_TABLE_PROBES; i++) {
     e = &table[(h + i) & PATCH_TABLE_MASK];
-    if (e->addr == addr || e->addr == 0) {
-      e->addr = addr;
-      e->written = written;
-      e->original = original;
-      return 0;
+    if (e->addr == addr || e->addr == 0)
+      break;
+    age = clock - e->stamp;
+    if (age >= oldest_age) {
+      oldest_age = age;
+      victim = e;
     }
   }
-  e = &table[h];
+  if (i == PATCH_TABLE_PROBES) {
+    e = victim;
+    evicted = 1;
+  }
   e->addr = addr;
   e->written = written;
   e->original = original;
-  return 1;
+  e->stamp = clock;
+  return evicted;
 }
 
 /* ---- One screen-space command word ---- */
@@ -155,12 +165,13 @@ static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int 
 
 /*
  * Scale the viewport/offset/region/scissor word found at list address
- * `addr`. offset16[0..1] is the game's latest X/Y offset (1/16 pixel); it is
+ * `addr`. `clock` is any counter that advances over time (one per enqueued
+ * list in the plugin); it only orders entries for eviction. offset16[0..1] is the game's latest X/Y offset (1/16 pixel); it is
  * updated from OFFSETX/OFFSETY words, including re-sent ones, and used for
  * the viewport center. *out receives the word to store.
  */
-static inline int scaleScreenWord(PatchEntry *table, unsigned int addr, unsigned int word,
-                                  unsigned int offset16[2], unsigned int *out) {
+static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigned int addr,
+                                  unsigned int word, unsigned int offset16[2], unsigned int *out) {
   unsigned int cmd = word >> 24;
   unsigned int data = word & 0xffffff;
   unsigned int new_data;
@@ -172,6 +183,7 @@ static inline int scaleScreenWord(PatchEntry *table, unsigned int addr, unsigned
       offset16[0] = orig & 0xffff;
     else if (cmd == GE_CMD_OFFSETY)
       offset16[1] = orig & 0xffff;
+    e->stamp = clock;
     *out = word;
     return SCREEN_RESENT;
   }
@@ -209,7 +221,7 @@ static inline int scaleScreenWord(PatchEntry *table, unsigned int addr, unsigned
   }
 
   *out = (cmd << 24) | (new_data & 0xffffff);
-  return patchStore(table, addr, *out, word) ? SCREEN_EVICTED : SCREEN_SCALED;
+  return patchStore(table, addr, *out, word, clock) ? SCREEN_EVICTED : SCREEN_SCALED;
 }
 
 #endif
