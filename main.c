@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev8"
+#define GEPATCH_DEV_VERSION "dev9"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -344,8 +344,11 @@ static int diagMatch(const DiagEntry *e, const DiagEntry *k) {
          e->tfmt == k->tfmt && e->tmode == k->tmode && e->through == k->through;
 }
 
+static void carDraw(void); // dev9, below
+
 // kind: DK_DROP_FB / DK_DROP_TEX for a dropped draw, DK_KEPT for one that is
 // drawn (recorded only if it samples a known target or uses env/proj mapping).
+// Every kept 3D draw also goes to carDraw.
 static void diagDraw(int kind) {
   DiagEntry k;
   DiagEntry *e = NULL;
@@ -354,6 +357,9 @@ static void diagDraw(int kind) {
 
   if (!diag_enabled)
     return;
+
+  if (kind == DK_KEPT && !(ge_shadow[GE_CMD_VERTEXTYPE] & GE_VTYPE_THROUGH_MASK))
+    carDraw();
 
   tme = ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1;
   if (tme) {
@@ -418,8 +424,260 @@ static void diagDraw(int kind) {
   diag_dirty = 1;
 }
 
-// Dump file writer: one open/close per dump, written in 2 KB chunks.
-static char dump_buf[2048];
+// ---- dev9: car-draw diagnostics (log only, no behaviour change) ----
+// dev8 showed the black car body is not a dropped draw or an empty render
+// target: the body pass is kept and still comes out black. Records every
+// kept 3D draw whose vertex type has normals (car meshes use vt=0x142; the
+// scenery's 0x19f has none) with the state that can turn a textured, lit
+// mesh black: texture and CLUT contents (sampled: all zero or not), texfunc,
+// blend with FIX colours, material/ambient/light colours, depth, stencil,
+// alpha test and masks (the native buffer is 565, so stencil and
+// destination alpha of a 5551 game are gone). Plus a census of all kept 3D
+// draws per vertex type, in case the body pass has no normals.
+
+// CLUT as last loaded (LOADCLUT copies it on chip; CLUTADDR may change after).
+static u32 car_clut_addr, car_clut_blocks;
+
+static void diagClutLoad(u32 data) {
+  car_clut_addr = ((ge_shadow[GE_CMD_CLUTADDRUPPER] & 0x0f0000) << 8) |
+                  (ge_shadow[GE_CMD_CLUTADDR] & 0xffffff);
+  car_clut_blocks = data & 0x3f;
+}
+
+// Registers snapshotted per draw; ST_CLUT/ST_CLUTBLK are appended after them.
+static const u8 car_cmds[] = {
+  GE_CMD_TEXSIZE0, GE_CMD_TEXMODE, GE_CMD_CLUTFORMAT, GE_CMD_TEXENVCOLOR,        // 0-3
+  GE_CMD_TEXLEVEL, GE_CMD_TEXFILTER, GE_CMD_BLENDFIXEDA, GE_CMD_BLENDFIXEDB,     // 4-7
+  GE_CMD_MATERIALUPDATE, GE_CMD_MATERIALEMISSIVE, GE_CMD_MATERIALAMBIENT,        // 8-10
+  GE_CMD_MATERIALALPHA, GE_CMD_MATERIALDIFFUSE, GE_CMD_MATERIALSPECULAR,         // 11-13
+  GE_CMD_AMBIENTCOLOR, GE_CMD_AMBIENTALPHA, GE_CMD_LIGHTMODE,                    // 14-16
+  GE_CMD_LIGHTENABLE0, GE_CMD_LIGHTENABLE1, GE_CMD_LIGHTENABLE2, GE_CMD_LIGHTENABLE3, // 17-20
+  GE_CMD_LDC0, GE_CMD_LDC1, GE_CMD_LDC2, GE_CMD_LDC3,                            // 21-24
+  GE_CMD_ZTESTENABLE, GE_CMD_ZTEST, GE_CMD_ZWRITEDISABLE, GE_CMD_MINZ, GE_CMD_MAXZ, // 25-29
+  GE_CMD_CULLFACEENABLE, GE_CMD_CULL,                                            // 30-31
+  GE_CMD_STENCILTESTENABLE, GE_CMD_STENCILTEST, GE_CMD_STENCILOP,                // 32-34
+  GE_CMD_ALPHATESTENABLE, GE_CMD_ALPHATEST, GE_CMD_MASKRGB, GE_CMD_MASKALPHA,    // 35-38
+  GE_CMD_LOGICOPENABLE, GE_CMD_LOGICOP, GE_CMD_FOGENABLE, GE_CMD_COLORTESTENABLE, // 39-42
+};
+#define ST_CMDS (sizeof(car_cmds))
+#define ST_CLUT ST_CMDS
+#define ST_CLUTBLK (ST_CMDS + 1)
+#define ST_N (ST_CMDS + 2)
+
+#define PROBE_ZERO 1 // a sample read all zero
+#define PROBE_DATA 2 // a sample read non-zero data
+#define PROBE_BAD 4  // address outside RAM/VRAM, not read
+
+#define CAR_MAX 96
+typedef struct {
+  // key (target address left out: display buffers alternate every frame)
+  u32 vtype, tex, texfunc, blend;
+  u16 bufw;
+  u8 tfmt, tmode, tme, lit, fbfmt;
+  // last seen
+  u8 tex_probe, clut_probe;
+  u32 tgt_off, tgt_width, tgt_flags;
+  u32 tex_w[2], clut_w[2];
+  u32 st[ST_N];
+  u32 varies[2]; // bit per st[] field: value changed between draws
+  u32 count, first_s, last_s, probe_s;
+} CarEntry;
+static CarEntry car[CAR_MAX];
+static u32 car_count, car_full;
+static int car_last = -1;
+
+// Kept 3D draws per vertex type.
+#define VTC_MAX 32
+static struct {
+  u32 vtype, n, lit, tme, ab, first_s, last_s, last_tex;
+} vtc[VTC_MAX];
+static u32 vtc_count, vtc_full;
+
+// Reads 32 words spread over [addr, addr+bytes) through the uncached mirror
+// (what the GE sees). Returns PROBE_ZERO, PROBE_DATA or PROBE_BAD; w[0..1]
+// get the first two words.
+static int probeMem(u32 addr, u32 bytes, u32 *w) {
+  u32 a = addr & 0x0fffffff, base, limit, step, i, any = 0;
+
+  if ((a & 0x0f000000) == 0x04000000) {
+    a &= 0x1fffff;
+    base = 0x44000000;
+    limit = 0x200000;
+  } else if (a >= 0x08400000 && a < 0x0B000000) {
+    base = 0x40000000;
+    limit = 0x0B000000;
+  } else {
+    return PROBE_BAD;
+  }
+  a &= ~3u;
+  if (bytes < 8)
+    bytes = 8;
+  if (bytes > limit - a)
+    bytes = limit - a;
+  if (bytes < 8)
+    return PROBE_BAD;
+
+  w[0] = *(volatile u32 *)(base | a);
+  w[1] = *(volatile u32 *)(base | (a + 4));
+  any = w[0] | w[1];
+  step = (bytes / 32) & ~3u;
+  if (step < 4)
+    step = 4;
+  for (i = 0; i < 32 && i * step + 4 <= bytes; i++)
+    any |= *(volatile u32 *)(base | (a + i * step));
+  return any ? PROBE_DATA : PROBE_ZERO;
+}
+
+static void vtcNote(u32 vtype, u32 tme, u32 lit, u32 ab, u32 tex, u32 now) {
+  static int last = -1;
+  u32 i;
+  int hit = -1;
+
+  if (last >= 0 && vtc[last].vtype == vtype) {
+    hit = last;
+  } else {
+    for (i = 0; i < vtc_count; i++) {
+      if (vtc[i].vtype == vtype) {
+        hit = i;
+        break;
+      }
+    }
+  }
+  if (hit < 0) {
+    if (vtc_count == VTC_MAX) {
+      vtc_full++;
+      return;
+    }
+    hit = vtc_count++;
+    vtc[hit].vtype = vtype;
+    vtc[hit].first_s = now;
+  }
+  last = hit;
+  vtc[hit].n++;
+  vtc[hit].lit += lit;
+  vtc[hit].tme += tme;
+  vtc[hit].ab += ab;
+  vtc[hit].last_s = now;
+  if (tme)
+    vtc[hit].last_tex = tex;
+}
+
+// Called for every kept 3D (non-through) draw.
+static void carDraw(void) {
+  static const u8 tex_nibbles[11] = { 4, 4, 4, 8, 1, 2, 4, 8, 1, 2, 2 };
+  CarEntry k, *e = NULL;
+  u32 vtype = ge_shadow[GE_CMD_VERTEXTYPE] & 0xffffff;
+  u32 now = diagNow(), i, st[ST_N];
+
+  k.vtype = vtype;
+  k.tme = ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1;
+  k.lit = ge_shadow[GE_CMD_LIGHTINGENABLE] & 1;
+  k.blend = ((ge_shadow[GE_CMD_ALPHABLENDENABLE] & 1) << 28) | (ge_shadow[GE_CMD_BLENDMODE] & 0xffffff);
+  if (k.tme) {
+    k.tex = ((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_TEXADDR0] & 0xffffff);
+    k.bufw = ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0xffff;
+    k.tfmt = ge_shadow[GE_CMD_TEXFORMAT] & 0xf;
+    k.tmode = ge_shadow[GE_CMD_TEXMAPMODE] & 3;
+    k.texfunc = ge_shadow[GE_CMD_TEXFUNC] & 0xffffff;
+  } else {
+    k.tex = 0;
+    k.bufw = 0;
+    k.tfmt = 0;
+    k.tmode = 0;
+    k.texfunc = 0;
+  }
+  k.fbfmt = game_fb_format;
+
+  vtcNote(vtype, k.tme, k.lit, k.blend >> 28, k.tex, now);
+
+  if ((vtype & GE_VTYPE_NRM_MASK) == GE_VTYPE_NRM_NONE)
+    return;
+
+  if (car_last >= 0) {
+    CarEntry *c = &car[car_last];
+    if (c->vtype == k.vtype && c->tex == k.tex && c->texfunc == k.texfunc && c->blend == k.blend &&
+        c->bufw == k.bufw && c->tfmt == k.tfmt && c->tmode == k.tmode && c->tme == k.tme &&
+        c->lit == k.lit && c->fbfmt == k.fbfmt)
+      e = c;
+  }
+  if (!e) {
+    for (i = 0; i < car_count; i++) {
+      CarEntry *c = &car[i];
+      if (c->vtype == k.vtype && c->tex == k.tex && c->texfunc == k.texfunc && c->blend == k.blend &&
+          c->bufw == k.bufw && c->tfmt == k.tfmt && c->tmode == k.tmode && c->tme == k.tme &&
+          c->lit == k.lit && c->fbfmt == k.fbfmt) {
+        e = c;
+        car_last = i;
+        break;
+      }
+    }
+  }
+
+  for (i = 0; i < ST_CMDS; i++)
+    st[i] = ge_shadow[car_cmds[i]] & 0xffffff;
+  st[ST_CLUT] = car_clut_addr;
+  st[ST_CLUTBLK] = car_clut_blocks;
+
+  if (!e) {
+    if (car_count == CAR_MAX) {
+      car_full++;
+      return;
+    }
+    car_last = car_count;
+    e = &car[car_count++];
+    memset(e, 0, sizeof(*e));
+    e->vtype = k.vtype;
+    e->tex = k.tex;
+    e->texfunc = k.texfunc;
+    e->blend = k.blend;
+    e->bufw = k.bufw;
+    e->tfmt = k.tfmt;
+    e->tmode = k.tmode;
+    e->tme = k.tme;
+    e->lit = k.lit;
+    e->fbfmt = k.fbfmt;
+    e->first_s = now;
+    e->probe_s = now - 1; // probe on the first draw
+    memcpy(e->st, st, sizeof(st));
+  } else {
+    for (i = 0; i < ST_N; i++)
+      if (e->st[i] != st[i]) {
+        e->varies[i >> 5] |= 1u << (i & 31);
+        e->st[i] = st[i];
+      }
+  }
+
+  e->count++;
+  e->last_s = now;
+  e->tgt_off = cur_tgt.off;
+  e->tgt_width = cur_tgt.width;
+  e->tgt_flags = cur_tgt.flags;
+
+  // Contents at most once per second per key (uncached reads are slow).
+  if (e->probe_s != now) {
+    e->probe_s = now;
+    if (e->tme) {
+      u32 tsz = st[0];
+      u32 h = 1u << ((tsz >> 8) & 0xf);
+      u32 bw = e->bufw ? e->bufw : (1u << (tsz & 0xf));
+      u32 nib = e->tfmt < 11 ? tex_nibbles[e->tfmt] : 4;
+      u32 bytes = bw * h * nib / 2;
+      if (bytes > 0x100000)
+        bytes = 0x100000;
+      e->tex_probe |= probeMem(e->tex, bytes, e->tex_w);
+      if (e->tfmt >= 4 && e->tfmt <= 7) {
+        if (st[ST_CLUTBLK])
+          e->clut_probe |= probeMem(st[ST_CLUT], st[ST_CLUTBLK] * 32, e->clut_w);
+        else
+          e->clut_probe |= PROBE_ZERO; // LOADCLUT of 0 blocks: nothing loaded
+      }
+    }
+  }
+  diag_dirty = 1;
+}
+
+// Dump file writer: one open/close per dump, written in 8 KB chunks.
+static char dump_buf[8192];
 static u32 dump_len;
 static SceUID dump_fd = -1;
 
@@ -443,6 +701,142 @@ do { \
   snprintf(line_, sizeof(line_), __VA_ARGS__); \
   dumpAppend(line_); \
 } while (0)
+
+// Appends " name=value" for car[]'s st[i], '*' if it changed between draws.
+static char *carFld(char *p, char *end, const CarEntry *e, u32 i, const char *name, int digits) {
+  int n;
+  if (p >= end - 1)
+    return p;
+  n = snprintf(p, end - p, " %s=%0*x%s", name, digits, (unsigned int)e->st[i],
+               (e->varies[i >> 5] & (1u << (i & 31))) ? "*" : "");
+  if (n < 0)
+    return p;
+  return n < end - p ? p + n : end - 1;
+}
+
+static const char *probeName(u32 p) {
+  static const char *const names[8] = { "unread", "ZERO", "data", "ZERO+data", "bad-addr",
+                                        "bad+ZERO", "bad+data", "bad+ZERO+data" };
+  return names[p & 7];
+}
+
+static void carDump(void) {
+  static const char *const map_names[] = { "uv", "proj", "env", "m3" };
+  char line[400], *p, *end = line + sizeof(line);
+  u32 i;
+#define CAT(...) \
+  do { \
+    if (p < end - 1) { \
+      int n_ = snprintf(p, end - p, __VA_ARGS__); \
+      if (n_ > 0) \
+        p += n_ < end - p ? n_ : end - 1 - p; \
+    } \
+  } while (0)
+
+  dumpf("\nkept 3D draws per vertex type (%u types, %u not recorded):\n", (unsigned int)vtc_count,
+        (unsigned int)vtc_full);
+  for (i = 0; i < vtc_count; i++)
+    dumpf("  vt=%06x nrm=%u n=%u lit=%u tex=%u ab=%u last-tex=%08x t=%u-%u\n", (unsigned int)vtc[i].vtype,
+          (unsigned int)((vtc[i].vtype & GE_VTYPE_NRM_MASK) >> GE_VTYPE_NRM_SHIFT), (unsigned int)vtc[i].n,
+          (unsigned int)vtc[i].lit, (unsigned int)vtc[i].tme, (unsigned int)vtc[i].ab,
+          (unsigned int)vtc[i].last_tex, (unsigned int)vtc[i].first_s, (unsigned int)vtc[i].last_s);
+
+  dumpf("\nkept 3D draws with normals (%u keys, %u not recorded):\n", (unsigned int)car_count,
+        (unsigned int)car_full);
+  for (i = 0; i < car_count; i++) {
+    const CarEntry *e = &car[i];
+    const u32 *st = e->st;
+
+    p = line;
+    if (e->tme)
+      CAT("  #%u vt=%06x tex=%08x/%u/f%u %ux%u map=%s tf=%06x", (unsigned int)i,
+                    (unsigned int)e->vtype, (unsigned int)e->tex, (unsigned int)e->bufw,
+                    (unsigned int)e->tfmt, 1u << (st[0] & 0xf), 1u << ((st[0] >> 8) & 0xf),
+                    map_names[e->tmode], (unsigned int)e->texfunc);
+    else
+      CAT("  #%u vt=%06x untextured", (unsigned int)i, (unsigned int)e->vtype);
+    if (e->tgt_flags & TGT_UNKNOWN)
+      CAT(" ab=%u bm=%06x lt=%u fb=f%u tgt=lost/%u n=%u t=%u-%u\n",
+                    (unsigned int)(e->blend >> 28), (unsigned int)(e->blend & 0xffffff), (unsigned int)e->lit,
+                    (unsigned int)e->fbfmt, (unsigned int)e->tgt_width, (unsigned int)e->count,
+                    (unsigned int)e->first_s, (unsigned int)e->last_s);
+    else
+      CAT(" ab=%u bm=%06x lt=%u fb=f%u tgt=%06x/%u%s n=%u t=%u-%u\n",
+                    (unsigned int)(e->blend >> 28), (unsigned int)(e->blend & 0xffffff), (unsigned int)e->lit,
+                    (unsigned int)e->fbfmt, (unsigned int)e->tgt_off, (unsigned int)e->tgt_width,
+                    (e->tgt_flags & TGT_RESENT) ? "r" : "", (unsigned int)e->count,
+                    (unsigned int)e->first_s, (unsigned int)e->last_s);
+    dumpAppend(line);
+
+    p = line;
+    if (e->tme)
+      CAT("     texdata=%s(%08x %08x)", probeName(e->tex_probe), (unsigned int)e->tex_w[0],
+          (unsigned int)e->tex_w[1]);
+    else
+      CAT("    ");
+    if (e->tme && e->tfmt >= 4 && e->tfmt <= 7) {
+      p = carFld(p, end, e, ST_CLUT, "clut", 8);
+      p = carFld(p, end, e, ST_CLUTBLK, "blk", 2);
+      CAT(" clutdata=%s(%08x %08x)", probeName(e->clut_probe),
+                    (unsigned int)e->clut_w[0], (unsigned int)e->clut_w[1]);
+      p = carFld(p, end, e, 2, "cf", 6);
+    }
+    p = carFld(p, end, e, 1, "tmode", 6);
+    p = carFld(p, end, e, 4, "tlev", 6);
+    p = carFld(p, end, e, 5, "tfilt", 4);
+    p = carFld(p, end, e, 3, "tenv", 6);
+    p = carFld(p, end, e, 6, "fixA", 6);
+    p = carFld(p, end, e, 7, "fixB", 6);
+    CAT("\n");
+    dumpAppend(line);
+
+    p = line;
+    CAT("     mat");
+    p = carFld(p, end, e, 8, "upd", 1);
+    p = carFld(p, end, e, 9, "em", 6);
+    p = carFld(p, end, e, 10, "am", 6);
+    p = carFld(p, end, e, 11, "a", 2);
+    p = carFld(p, end, e, 12, "di", 6);
+    p = carFld(p, end, e, 13, "sp", 6);
+    p = carFld(p, end, e, 14, "amb", 6);
+    p = carFld(p, end, e, 15, "a", 2);
+    p = carFld(p, end, e, 16, "lmode", 1);
+    p = carFld(p, end, e, 17, "l0", 1);
+    p = carFld(p, end, e, 21, "ldc0", 6);
+    p = carFld(p, end, e, 18, "l1", 1);
+    p = carFld(p, end, e, 22, "ldc1", 6);
+    p = carFld(p, end, e, 19, "l2", 1);
+    p = carFld(p, end, e, 23, "ldc2", 6);
+    p = carFld(p, end, e, 20, "l3", 1);
+    p = carFld(p, end, e, 24, "ldc3", 6);
+    CAT("\n");
+    dumpAppend(line);
+
+    p = line;
+    CAT("     depth");
+    p = carFld(p, end, e, 25, "zt", 1);
+    p = carFld(p, end, e, 26, "zf", 1);
+    p = carFld(p, end, e, 27, "zwoff", 1);
+    p = carFld(p, end, e, 28, "minz", 4);
+    p = carFld(p, end, e, 29, "maxz", 4);
+    p = carFld(p, end, e, 30, "cull", 1);
+    p = carFld(p, end, e, 31, "cw", 1);
+    p = carFld(p, end, e, 32, "sten", 1);
+    p = carFld(p, end, e, 33, "stest", 6);
+    p = carFld(p, end, e, 34, "sop", 6);
+    p = carFld(p, end, e, 35, "at", 1);
+    p = carFld(p, end, e, 36, "atest", 6);
+    p = carFld(p, end, e, 37, "mrgb", 6);
+    p = carFld(p, end, e, 38, "ma", 2);
+    p = carFld(p, end, e, 39, "lop", 1);
+    p = carFld(p, end, e, 40, "lopf", 1);
+    p = carFld(p, end, e, 41, "fog", 1);
+    p = carFld(p, end, e, 42, "ct", 1);
+    CAT("\n");
+    dumpAppend(line);
+  }
+#undef CAT
+}
 
 static void diagDump(void) {
   static const char *const kind_names[] = { "drop-fb ", "drop-tex", "kept-rt ", "kept-map" };
@@ -472,6 +866,9 @@ static void diagDump(void) {
     dumpf("in=target+offset: texture lies in that target (272 lines assumed, so drop-* may be loose).\n");
     dumpf("kept-map: drawn, env/proj texture mapping. tgt lost=original word lost, r=from a re-sent list.\n");
     dumpf("ab=blend on, lt=lighting, bm=blendmode, tf=texfunc, vt=vertex type, n=draws, t=first-last s\n");
+    dumpf("dev9 tables at the end. texdata/clutdata: 32 words sampled at most once a second, ZERO=all zero,\n");
+    dumpf("  first two words in brackets. *=changed between draws of that key (last value shown).\n");
+    dumpf("  fb=game pixel format at the draw. zf: 0 never 1 always 2 eq 3 ne 4 lt 5 le 6 gt 7 ge.\n");
     dumpf("\ntargets (%u, %u not recorded):\n", (unsigned int)rt_count, (unsigned int)rt_full);
     for (i = 0; i < rt_count; i++) {
       RtEntry *e = &rt_seen[i];
@@ -506,6 +903,7 @@ static void diagDump(void) {
             (unsigned int)(e->blend & 0xffffff), (unsigned int)e->vtype, (unsigned int)e->count,
             (unsigned int)e->first_s, (unsigned int)e->last_s);
     }
+    carDump();
     dumpFlush();
     sceIoClose(dump_fd);
     dump_fd = -1;
@@ -936,6 +1334,8 @@ void patchGeList(u32 *list, u32 *stall) {
 
     state.ge_cmd[cmd] = data;
     ge_shadow[cmd] = data;
+    if (cmd == GE_CMD_LOADCLUT)
+      diagClutLoad(data);
 
     switch (cmd) {
       // Skip matrix data
