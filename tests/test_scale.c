@@ -186,8 +186,53 @@ static void test_center_independent_of_offset(void) {
   CHECK(f24ToFloat(out) == 2048.0f, "center after offset 0 -> %f", f24ToFloat(out));
 }
 
+/* dev10: Ridge Racers' 64x64 env pass (dev9 log) inherits the main pass's
+ * offset 1808/1912, scaled to 1568/1776. Its centers 1840/1944 must move
+ * so every point lands where it did on the PSP; other words stay. */
+static void check_psp_res_axis(float scale, float center, unsigned int game16, int axis_x) {
+  unsigned int cur16, out, c2, scaled;
+  float ndc;
+  int r;
+  reset();
+  scaleScreenWord(table, 1, 0x08900000, word(axis_x ? GE_CMD_OFFSETX : GE_CMD_OFFSETY, game16), &out);
+  cur16 = out & 0xffff;
+  CHECK(screenOriginal(table, 0x08900000, out) == word(axis_x ? GE_CMD_OFFSETX : GE_CMD_OFFSETY, game16),
+        "original offset recovered from the written word");
+  r = pspResScreenWord(table, 1, 0x08a00000, word(axis_x ? GE_CMD_VIEWPORTXCENTER : GE_CMD_VIEWPORTYCENTER, f24(center)),
+                       game16, cur16, &out);
+  c2 = out & 0xffffff;
+  CHECK(r == SCREEN_SCALED, "center rewritten");
+  for (ndc = -1.0f; ndc <= 1.0f; ndc += 0.25f) {
+    float want = pixel(scale, center, game16, ndc);
+    float got = pixel(scale, f24ToFloat(c2), cur16, ndc);
+    CHECK(fabsf(want - got) < 0.01f, "psp-res axis %d ndc=%.2f want %.3f got %.3f", axis_x, ndc, want, got);
+  }
+  /* Re-sent: left alone. */
+  r = pspResScreenWord(table, 1, 0x08a00000, out, game16, cur16, &out);
+  CHECK(r == SCREEN_RESENT && (out & 0xffffff) == c2, "re-sent center untouched");
+  /* Other words: as the game wrote them, nothing recorded. */
+  scaled = word(axis_x ? GE_CMD_VIEWPORTXSCALE : GE_CMD_VIEWPORTYSCALE, f24(scale));
+  r = pspResScreenWord(table, 1, 0x08a00004, scaled, game16, cur16, &out);
+  CHECK(r == SCREEN_RESENT && out == scaled && !patchLookup(table, 0x08a00004), "scale kept");
+  r = pspResScreenWord(table, 1, 0x08a00008, word(GE_CMD_SCISSOR2, (63 << 10) | 63), game16, cur16, &out);
+  CHECK(r == SCREEN_RESENT && out == word(GE_CMD_SCISSOR2, (63 << 10) | 63), "scissor kept");
+}
+
+static void test_psp_res_pass(void) {
+  unsigned int out;
+  check_psp_res_axis(32.0f, 1840.0f, 1808 << 4, 1);
+  check_psp_res_axis(-32.0f, 1944.0f, 1912 << 4, 0);
+  CHECK(f24ToFloat(pspResCenter(f24(1840.0f), 1808 << 4, 1568 << 4)) == 1600.0f, "RR x center 1600");
+  CHECK(f24ToFloat(pspResCenter(f24(1944.0f), 1912 << 4, 1776 << 4)) == 1808.0f, "RR y center 1808");
+  /* Pass that sets its own offset (unscaled): no-op. */
+  reset();
+  pspResScreenWord(table, 1, 0x08a00000, word(GE_CMD_VIEWPORTXCENTER, f24(2048.0f)), 1808 << 4, 1808 << 4, &out);
+  CHECK(f24ToFloat(out) == 2048.0f, "center unchanged with the game's offset in place");
+}
+
 int main(void) {
   test_f24();
+  test_psp_res_pass();
   test_viewport();
   test_corners();
   test_resent_lists();

@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev9"
+#define GEPATCH_DEV_VERSION "dev10"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -110,6 +110,37 @@ static int video_fallback = 1;
 //   CIRCLE   = detect video but never switch the display (log only)
 static int video_switch = 1;
 
+// ---- dev10 experiment A (hold D-pad Down at boot) ----
+// Ridge Racers renders a 64x64 565 environment map at VRAM offset 0x1fe000
+// every frame and the car's reflection pass (projection mapping) samples
+// it; GePatch dropped both (the target is not 512/960 wide, and real VRAM
+// is full of the native buffers), so race cars show only their dark base
+// pass (STATUS.md Next 1). With Down held, that target is pointed at fake
+// VRAM in RAM (FRAMEBUFWIDTH high byte 0x0A = address 0x0A1fe000, where the
+// game's texture words already look) and drawn at PSP resolution; the
+// reflection pass that samples it is kept. Tests in one run whether Sony's
+// GE emulator accepts a render target in main RAM and whether the env pass
+// is the missing paint. Off in upstream mode and in the XMB.
+static int env_ram = 0;
+#define ENV_FBP 0x1fe000 // target offset as the game sets it (dev8/dev9 dumps)
+#define ENV_W 64
+#define ENV_BYTES (ENV_W * 64 * 2)
+#define ENV_RAM_ADDR (FAKE_VRAM | ENV_FBP)
+#define ENV_PATTERN 0xF81FF81F // magenta in 565: shows up if the GE never writes there
+// Env target is the current render target (GE register: persists across lists).
+static int env_now = 0;
+// Set when the target switches from env to another; the next draw logs its state.
+static int env_left = 0;
+// OFFSETX/Y: the game's value and the word the GE holds (1/16 pixel).
+static u32 ofs_game[2], ofs_cur[2];
+static struct {
+  u32 filled;       // magenta written into both probe regions
+  u32 draws3d, draws2d; // draws to the env target since the last report
+  u32 sampled;      // kept draws sampling the env target (reflection pass)
+  u32 last_sum[2];
+} envs;
+static SeenSet seen_envdraw, seen_envscreen;
+
 // Last framebuffer pixel format the game set (original, before rewrite).
 static u32 game_fb_format = GE_FORMAT_565;
 
@@ -189,6 +220,7 @@ static int fbwLooksPatched(u32 fbw) {
 }
 
 #define TGT_IGNORED 1
+#define TGT_RAM 8     // dev10: env target redirected to fake VRAM in RAM
 #define TGT_RESENT 2  // re-sent list, original words from fbmap
 #define TGT_UNKNOWN 4 // re-sent list, original no longer in fbmap
 
@@ -205,6 +237,7 @@ typedef struct {
 static RtEntry rt_seen[RT_MAX];
 static u32 rt_count, rt_full, rt_gen;
 
+// ignored: TGT_IGNORED and/or TGT_RAM bits, accumulated per target.
 static void rtNote(u32 off, u32 width, u32 fmt, int ignored, u32 now) {
   u32 i;
   RtEntry *e;
@@ -213,8 +246,7 @@ static void rtNote(u32 off, u32 width, u32 fmt, int ignored, u32 now) {
     if (e->off == off && e->width == width && e->fmt == fmt) {
       e->pairs++;
       e->last_s = now;
-      if (ignored)
-        e->ignored = 1;
+      e->ignored |= ignored;
       return;
     }
   }
@@ -234,10 +266,11 @@ static void rtNote(u32 off, u32 width, u32 fmt, int ignored, u32 now) {
 
 // Called when a FRAMEBUFPTR/FRAMEBUFWIDTH pair is complete, after
 // patchGeList has written its final words.
-static void diagTarget(u32 fbp, u32 fbw, u32 *fbw_addr, int ignored) {
+// tflags: 0 (drawn), TGT_IGNORED or TGT_RAM.
+static void diagTarget(u32 fbp, u32 fbw, u32 *fbw_addr, int tflags) {
   u32 slot = ((u32)fbw_addr >> 2) & (FBMAP_SIZE - 1);
   u32 fmt = game_fb_format;
-  u32 flags = ignored ? TGT_IGNORED : 0;
+  u32 flags = tflags;
 
   if (!diag_enabled)
     return;
@@ -265,7 +298,7 @@ static void diagTarget(u32 fbp, u32 fbw, u32 *fbw_addr, int ignored) {
   cur_tgt.width = fbw & 0xffff;
   cur_tgt.fmt = fmt;
   cur_tgt.flags = flags;
-  rtNote(cur_tgt.off, cur_tgt.width, fmt, ignored, diagNow());
+  rtNote(cur_tgt.off, cur_tgt.width, fmt, tflags, diagNow());
 }
 
 // Registry target holding a texture address (fake or real VRAM), with the
@@ -344,6 +377,9 @@ static int diagMatch(const DiagEntry *e, const DiagEntry *k) {
          e->tfmt == k->tfmt && e->tmode == k->tmode && e->through == k->through;
 }
 
+// dev9 car tables: compiled out since dev10, because the per-draw table and
+// its ~40 KB dump every 10 s made races lag. Set to 1 to bring them back.
+#define CAR_DIAG 0
 static void carDraw(void); // dev9, below
 
 // kind: DK_DROP_FB / DK_DROP_TEX for a dropped draw, DK_KEPT for one that is
@@ -358,7 +394,7 @@ static void diagDraw(int kind) {
   if (!diag_enabled)
     return;
 
-  if (kind == DK_KEPT && !(ge_shadow[GE_CMD_VERTEXTYPE] & GE_VTYPE_THROUGH_MASK))
+  if (CAR_DIAG && kind == DK_KEPT && !(ge_shadow[GE_CMD_VERTEXTYPE] & GE_VTYPE_THROUGH_MASK))
     carDraw();
 
   tme = ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1;
@@ -425,6 +461,8 @@ static void diagDraw(int kind) {
 }
 
 // ---- dev9: car-draw diagnostics (log only, no behaviour change) ----
+// Compiled out since dev10 (CAR_DIAG, defined with the dev8 code above).
+
 // dev8 showed the black car body is not a dropped draw or an empty render
 // target: the body pass is kept and still comes out black. Records every
 // kept 3D draw whose vertex type has normals (car meshes use vt=0x142; the
@@ -866,14 +904,20 @@ static void diagDump(void) {
     dumpf("in=target+offset: texture lies in that target (272 lines assumed, so drop-* may be loose).\n");
     dumpf("kept-map: drawn, env/proj texture mapping. tgt lost=original word lost, r=from a re-sent list.\n");
     dumpf("ab=blend on, lt=lighting, bm=blendmode, tf=texfunc, vt=vertex type, n=draws, t=first-last s\n");
-    dumpf("dev9 tables at the end. texdata/clutdata: 32 words sampled at most once a second, ZERO=all zero,\n");
-    dumpf("  first two words in brackets. *=changed between draws of that key (last value shown).\n");
-    dumpf("  fb=game pixel format at the draw. zf: 0 never 1 always 2 eq 3 ne 4 lt 5 le 6 gt 7 ge.\n");
+    dumpf("RAM(env): dev10 D-pad Down, target drawn at psp res into 0a1fe000.\n");
+    if (CAR_DIAG) {
+      dumpf("dev9 tables at the end. texdata/clutdata: 32 words sampled at most once a second, ZERO=all zero,\n");
+      dumpf("  first two words in brackets. *=changed between draws of that key (last value shown).\n");
+      dumpf("  fb=game pixel format at the draw. zf: 0 never 1 always 2 eq 3 ne 4 lt 5 le 6 gt 7 ge.\n");
+    }
     dumpf("\ntargets (%u, %u not recorded):\n", (unsigned int)rt_count, (unsigned int)rt_full);
     for (i = 0; i < rt_count; i++) {
       RtEntry *e = &rt_seen[i];
       dumpf("  %06x/%u/f%u %s pairs=%u t=%u-%u\n", (unsigned int)e->off, (unsigned int)e->width,
-            (unsigned int)e->fmt, e->ignored ? "IGNORED" : "drawn", (unsigned int)e->pairs,
+            (unsigned int)e->fmt,
+            (e->ignored & TGT_RAM) ? ((e->ignored & TGT_IGNORED) ? "RAM+IGNORED" : "RAM(env)")
+                                   : e->ignored ? "IGNORED" : "drawn",
+            (unsigned int)e->pairs,
             (unsigned int)e->first_s, (unsigned int)e->last_s);
     }
     dumpf("\ndraws (%u keys, %u not recorded):\n", (unsigned int)diag_count, (unsigned int)diag_full);
@@ -903,7 +947,8 @@ static void diagDump(void) {
             (unsigned int)(e->blend & 0xffffff), (unsigned int)e->vtype, (unsigned int)e->count,
             (unsigned int)e->first_s, (unsigned int)e->last_s);
     }
-    carDump();
+    if (CAR_DIAG)
+      carDump();
     dumpFlush();
     sceIoClose(dump_fd);
     dump_fd = -1;
@@ -1068,6 +1113,7 @@ typedef struct {
   u32 texbufwidth[8];
   u32 framebufptr;
   u32 framebufwidth;
+  u32 *framebufptr_addr;
   u32 *framebufwidth_addr;
   u32 framebuf;
 
@@ -1182,7 +1228,32 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
   }
 
   unsigned int new_word;
-  int result = scaleScreenWord(patch_table, patch_clock, (u32)list, word, &new_word);
+  int result;
+  int axis = cmd == GE_CMD_OFFSETX ? 0 : cmd == GE_CMD_OFFSETY ? 1 : -1;
+
+  if (env_now) {
+    // dev10: PSP-res pass. Words as the game set them; centres shifted
+    // for the scaled offset it inherits (scale.h, pspResScreenWord).
+    int y = cmd == GE_CMD_VIEWPORTYCENTER;
+    result = pspResScreenWord(patch_table, patch_clock, (u32)list, word, ofs_game[y], ofs_cur[y],
+                              &new_word);
+    if (axis >= 0)
+      ofs_game[axis] = ofs_cur[axis] = data & 0xffff;
+    if (result != SCREEN_RESENT) {
+      *list = new_word;
+      stats.screen++;
+    }
+    if (firstSeen(&seen_envscreen, word))
+      log("screen env cmd=%02x %06x -> %06x\n", (unsigned int)cmd, (unsigned int)data,
+          (unsigned int)(*list & 0xffffff));
+    return;
+  }
+
+  if (env_ram && axis >= 0)
+    ofs_game[axis] = screenOriginal(patch_table, (u32)list, word) & 0xffff;
+  result = scaleScreenWord(patch_table, patch_clock, (u32)list, word, &new_word);
+  if (env_ram && axis >= 0)
+    ofs_cur[axis] = new_word & 0xffff;
 
   if (result == SCREEN_RESENT) {
     stats.resent++;
@@ -1307,6 +1378,94 @@ static void restoreGeState(void) {
   _sceGeListEnQueue((void *)RESTORE_LIST, NULL, -1, NULL);
 }
 
+// ---- dev10 experiment A helpers ----
+
+// First env target seen: fill the RAM target and the free 4 KB at the end
+// of real VRAM (where env rows 32-63 land if the GE ignores the address
+// high byte) with magenta, so envReport can tell which one the GE writes.
+static void envFill(void) {
+  u32 i;
+  if (envs.filled)
+    return;
+  envs.filled = 1;
+  for (i = 0; i < ENV_BYTES; i += 4)
+    *(volatile u32 *)((ENV_RAM_ADDR | 0x40000000) + i) = ENV_PATTERN;
+  for (i = 0; i < 0x1000; i += 4)
+    *(volatile u32 *)(0x441ff000 + i) = ENV_PATTERN;
+  log("envram t=%u: first env target; 0a1fe000 (8 KB) and VRAM tail 041ff000 (4 KB) set to magenta\n",
+      (unsigned int)diagNow());
+}
+
+// Viewport/scissor the GE holds now, as PSP-style pixels.
+static void envLogState(const char *what) {
+  u32 s2 = last_patched_word[GE_CMD_SCISSOR2] & 0xffffff;
+  u32 vxs = last_patched_word[GE_CMD_VIEWPORTXSCALE] & 0xffffff;
+  u32 vys = last_patched_word[GE_CMD_VIEWPORTYSCALE] & 0xffffff;
+  u32 vxc = last_patched_word[GE_CMD_VIEWPORTXCENTER] & 0xffffff;
+  u32 vyc = last_patched_word[GE_CMD_VIEWPORTYCENTER] & 0xffffff;
+  u32 ox = last_patched_word[GE_CMD_OFFSETX] & 0xffff;
+  u32 oy = last_patched_word[GE_CMD_OFFSETY] & 0xffff;
+  u32 key = s2 ^ (vxs << 1) ^ (vys << 2) ^ (vxc << 3) ^ (vyc << 4) ^ (ox << 5) ^ (oy << 6) ^
+            ((u32)what[0] << 24);
+
+  if (!firstSeen(&seen_envdraw, key))
+    return;
+  log("%s t=%u: vp scale %d/%d centre %d/%d scissor2 %u,%u\n", what, (unsigned int)diagNow(),
+      (int)f24ToFloat(vxs), (int)f24ToFloat(vys), (int)(f24ToFloat(vxc) - ox / 16.0f),
+      (int)(f24ToFloat(vyc) - oy / 16.0f), (unsigned int)(s2 & 0x3ff),
+      (unsigned int)((s2 >> 10) & 0x3ff));
+}
+
+// Every kept PRIM while env_ram is on.
+static void envDraw(void) {
+  int through = (state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH;
+
+  if (env_now) {
+    if (through) {
+      envs.draws2d++;
+    } else {
+      envs.draws3d++;
+      envLogState("env draw"); // want: scale 32/-32, centre 32/32, scissor 63,63
+    }
+    return;
+  }
+  if (env_left) {
+    env_left = 0;
+    envLogState("after env"); // want the main pass: 480/-272, 480/272, 959,543
+  }
+  if ((ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1) &&
+      (((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_TEXADDR0] & 0xffffff)) ==
+          ENV_RAM_ADDR)
+    envs.sampled++;
+}
+
+// With the stats line: draws to and from the env target, and whether the
+// magenta in RAM / in the VRAM tail is still there (sum changes = redrawn).
+static void envReport(void) {
+  u32 i, w, magenta[2] = { 0, 0 }, sum[2] = { 0, 0 };
+
+  if (!env_ram)
+    return;
+  if (envs.filled) {
+    for (i = 0; i < 32; i++) {
+      w = *(volatile u32 *)((ENV_RAM_ADDR | 0x40000000) + i * 252); // diagonal over 8 KB
+      magenta[0] += w == ENV_PATTERN;
+      sum[0] = ((sum[0] << 1) | (sum[0] >> 31)) ^ w;
+      w = *(volatile u32 *)(0x441ff000 + i * 124); // diagonal over 4 KB
+      magenta[1] += w == ENV_PATTERN;
+      sum[1] = ((sum[1] << 1) | (sum[1] >> 31)) ^ w;
+    }
+  }
+  log("envram t=%u 3d=%u 2d=%u refl=%u ram=%u/32 %08x%s tail=%u/32 %08x%s\n",
+      (unsigned int)diagNow(), (unsigned int)envs.draws3d, (unsigned int)envs.draws2d,
+      (unsigned int)envs.sampled, (unsigned int)magenta[0], (unsigned int)sum[0],
+      envs.filled && sum[0] != envs.last_sum[0] ? " changed" : "", (unsigned int)magenta[1],
+      (unsigned int)sum[1], envs.filled && sum[1] != envs.last_sum[1] ? " changed" : "");
+  envs.last_sum[0] = sum[0];
+  envs.last_sum[1] = sum[1];
+  envs.draws3d = envs.draws2d = envs.sampled = 0;
+}
+
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
 void patchGeList(u32 *list, u32 *stall) {
   if (videoPlaybackActive()) {
@@ -1334,7 +1493,7 @@ void patchGeList(u32 *list, u32 *stall) {
 
     state.ge_cmd[cmd] = data;
     ge_shadow[cmd] = data;
-    if (cmd == GE_CMD_LOADCLUT)
+    if (CAR_DIAG && cmd == GE_CMD_LOADCLUT)
       diagClutLoad(data);
 
     switch (cmd) {
@@ -1556,6 +1715,8 @@ void patchGeList(u32 *list, u32 *stall) {
           break;
         }
         diagDraw(DK_KEPT);
+        if (env_ram)
+          envDraw();
 
         if (data & 0xffff)
           native_frame_ready = 1;
@@ -1567,6 +1728,12 @@ void patchGeList(u32 *list, u32 *stall) {
 
           u8 vertex_size = 0, pos_off = 0, visit_off = 0;
           getVertexInfo(state.vertex_type, &vertex_size, &pos_off, &visit_off);
+
+          // dev10: the env target is drawn at PSP size: 2D coordinates stay.
+          if (env_now) {
+            AdvanceVerts(count, vertex_size);
+            break;
+          }
 
           u16 lower = 0;
           u16 upper = count;
@@ -1686,37 +1853,69 @@ exit_loop:
         // dev2 recovered the original words through the patch table; that
         // misfires because the word written here (ptr 0) is also a normal
         // game value. Upstream behaviour: a re-sent list reads ptr 0.
+        // dev10 (env_ram): the env target's words are written as soon as
+        // they are walked (offset kept, high byte 0x0A), so a pair split
+        // over two stall chunks never runs with a wrong half; corrected
+        // below if the pair turns out to be another target.
         if (cmd == GE_CMD_FRAMEBUFPTR) {
-          *list = (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
+          if (!(env_ram && data == ENV_FBP))
+            *list = (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
           state.framebufptr = op;
+          state.framebufptr_addr = list;
         } else {
           u16 pitch = (op & 0xffff) != 512 ? (op & 0xffff) : 960;
-          *list = (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch;
+          if (env_ram && pitch == ENV_W)
+            *list = (cmd << 24) | ((FAKE_VRAM >> 24) << 16) | ENV_W;
+          else
+            *list = (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch;
           state.framebufwidth = op;
           state.framebufwidth_addr = list;
         }
 
         if (state.framebufptr && state.framebufwidth) {
-          state.framebuf = FAKE_VRAM | (state.framebufptr & 0xffffff);
-
+          u32 fbp = state.framebufptr & 0xffffff;
           // This allows more games to work, but causes weird triangles in Sonic.
           u32 pitch = state.framebufwidth & 0xffff;
-          if (pitch == 512 || pitch == 960) {
-            state.ignore_framebuf = 0;
-          } else {
-            *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0;
+          // Re-sent lists hold our words: offset 1fe000 and width 64 either way.
+          int env = env_ram && fbp == ENV_FBP && pitch == ENV_W;
+
+          state.framebuf = FAKE_VRAM | fbp;
+
+          if (env) {
+            *state.framebufptr_addr = (GE_CMD_FRAMEBUFPTR << 24) | ENV_FBP;
+            *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((FAKE_VRAM >> 24) << 16) | ENV_W;
+            last_patched_word[GE_CMD_FRAMEBUFPTR] = *state.framebufptr_addr;
             last_patched_word[GE_CMD_FRAMEBUFWIDTH] = *state.framebufwidth_addr;
-            state.ignore_framebuf = 1;
+            state.ignore_framebuf = 0;
+            envFill();
+          } else {
+            if (env_ram && fbp == ENV_FBP) {
+              // Offset left at walk time, but the width says another target.
+              *state.framebufptr_addr = (GE_CMD_FRAMEBUFPTR << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
+              last_patched_word[GE_CMD_FRAMEBUFPTR] = *state.framebufptr_addr;
+            }
+            if (pitch == 512 || pitch == 960) {
+              state.ignore_framebuf = 0;
+            } else {
+              *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0;
+              last_patched_word[GE_CMD_FRAMEBUFWIDTH] = *state.framebufwidth_addr;
+              state.ignore_framebuf = 1;
+            }
           }
+          if (env_now && !env)
+            env_left = 1;
+          env_now = env;
 
-          if (firstSeen(&seen_framebuf, (state.framebufptr & 0xffffff) ^ (pitch << 20)))
-            log("framebuf ptr=%06x width=%u fmt=%u %s\n",
-                (unsigned int)(state.framebufptr & 0xffffff), (unsigned int)pitch,
-                (unsigned int)game_fb_format, state.ignore_framebuf ? "IGNORED" : "drawn");
+          if (firstSeen(&seen_framebuf, fbp ^ (pitch << 20)))
+            log("framebuf ptr=%06x width=%u fmt=%u %s\n", (unsigned int)fbp, (unsigned int)pitch,
+                (unsigned int)game_fb_format,
+                env ? "RAM 0a1fe000 (env, psp res)" : state.ignore_framebuf ? "IGNORED" : "drawn");
 
-          insertFramebuf(state.framebuf, 0x400);
+          // The env target is real now: draws sampling it are kept.
+          if (!env)
+            insertFramebuf(state.framebuf, 0x400);
           diagTarget(state.framebufptr, state.framebufwidth, state.framebufwidth_addr,
-                     state.ignore_framebuf);
+                     env ? TGT_RAM : state.ignore_framebuf ? TGT_IGNORED : 0);
 
           state.framebufptr = 0;
           state.framebufwidth = 0;
@@ -1971,6 +2170,7 @@ static void reportStats(void) {
       (unsigned int)stats.screen, (unsigned int)stats.resent, (unsigned int)stats.evict,
       (unsigned int)stats.copies, (unsigned int)stats.flips, (unsigned int)stats.overflow,
       video_active);
+  envReport();
 
   memset(&stats, 0, sizeof(stats));
   last_report = now;
@@ -2117,11 +2317,14 @@ int module_start(SceSize args, void *argp) {
   }
   if (pad.Buttons & PSP_CTRL_CIRCLE)
     video_switch = 0;
-  log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s\n",
+  // dev10 experiment A: D-pad Down (Up wins; never in the XMB).
+  if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen)
+    env_ram = 1;
+  log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s, envram %s\n",
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down)" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;

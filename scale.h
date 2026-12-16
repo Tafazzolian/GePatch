@@ -210,4 +210,48 @@ static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigne
   return patchStore(table, addr, *out, word, clock) ? SCREEN_EVICTED : SCREEN_SCALED;
 }
 
+/* The game's own word behind `word` at `addr`: the recorded original when
+ * the address still holds what we wrote there, else `word` itself. */
+static inline unsigned int screenOriginal(PatchEntry *table, unsigned int addr, unsigned int word) {
+  PatchEntry *e = patchLookup(table, addr);
+  return e && e->written == word ? e->original : word;
+}
+
+/* ---- A pass kept at PSP resolution inside a scaled frame (dev10) ----
+ *
+ * A render target drawn at PSP size (Ridge Racers' 64x64 environment map,
+ * moved to RAM) keeps the game's viewport scale, scissor, region and
+ * offset words. The screen offset is a GE register that persists, and the
+ * game need not set it for the pass: Ridge Racers' env pass inherits the
+ * main pass's 1808/1912, which the plugin scaled to 1568/1776. Pixel =
+ * scale*ndc + center - offset, so only the center moves:
+ *   center' = center - game_offset + current_offset
+ * (offsets in 1/16 pixel). With the game's offset in place it is a no-op.
+ */
+static inline unsigned int pspResCenter(unsigned int data, unsigned int game_ofs16,
+                                        unsigned int cur_ofs16) {
+  return floatToF24(f24ToFloat(data) - game_ofs16 / 16.0f + cur_ofs16 / 16.0f);
+}
+
+/* Same contract as scaleScreenWord: centers are rewritten and recorded in
+ * the table (so a re-sent list is not shifted twice), every other screen
+ * word is left as the game wrote it (SCREEN_RESENT, nothing stored). */
+static inline int pspResScreenWord(PatchEntry *table, unsigned int clock, unsigned int addr,
+                                   unsigned int word, unsigned int game_ofs16,
+                                   unsigned int cur_ofs16, unsigned int *out) {
+  unsigned int cmd = word >> 24;
+  PatchEntry *e;
+
+  *out = word;
+  if (cmd != GE_CMD_VIEWPORTXCENTER && cmd != GE_CMD_VIEWPORTYCENTER)
+    return SCREEN_RESENT;
+  e = patchLookup(table, addr);
+  if (e && e->written == word) {
+    e->stamp = clock;
+    return SCREEN_RESENT;
+  }
+  *out = (cmd << 24) | (pspResCenter(word & 0xffffff, game_ofs16, cur_ofs16) & 0xffffff);
+  return patchStore(table, addr, *out, word, clock) ? SCREEN_EVICTED : SCREEN_SCALED;
+}
+
 #endif
