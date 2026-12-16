@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev7"
+#define GEPATCH_DEV_VERSION "dev8"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -63,7 +63,7 @@ void logmsg(const char *msg) {
 #define log(...) \
 do { \
   if (log_lines_left > 0) { \
-    char msg[160]; \
+    char msg[200]; \
     log_lines_left--; \
     snprintf(msg, sizeof(msg), __VA_ARGS__); \
     logmsg(msg); \
@@ -147,6 +147,376 @@ static struct {
   u32 flips;      // sceDisplaySetFrameBuf calls
   u32 overflow;   // CALL stack overflows (sub-list skipped)
 } stats;
+
+// ---- dev8: render-target diagnostics (log only, no behaviour change) ----
+// STATUS.md Next 1: Ridge Racers' car body renders black. Theory: the car
+// samples an off-screen render target whose draws GePatch drops, either in
+// the same list (draw dropped by ignore_texture) or in an earlier one (draw
+// kept, reads never-written fake VRAM). Records, per distinct key, every
+// dropped draw (target, texture) and every kept textured draw that samples
+// a render target seen earlier this session or uses environment/projection
+// mapping. The table is rewritten to RT_LOG_PREFIX<game id>.txt every 10 s
+// while it changes. Nothing here feeds back into the drop rules.
+
+#define RT_LOG_PREFIX "ms0:/ge_patch_dev_rt_"
+
+static int diag_enabled = 1; // off with SQUARE: no recording, no dump file
+static char game_id[11];
+static u32 diag_t0;
+
+// GE registers as last walked, never cleared (the GE keeps them across
+// lists; state.ge_cmd is cleared for every list).
+static u32 ge_shadow[256];
+
+static u32 diagNow(void) {
+  return (sceKernelGetSystemTimeLow() - diag_t0) / 1000000U;
+}
+
+// Original framebuffer words per FRAMEBUFWIDTH word address. A re-sent list
+// holds our rewritten words (ptr 0, width 0 or 960), so without this every
+// re-sent target would log as 000000/0.
+#define FBMAP_SIZE 128
+static struct {
+  u32 addr, written, fbp, fbw, fmt;
+} fbmap[FBMAP_SIZE];
+
+// Words patchGeList leaves in a list: width 960 (drawn) or 0 (ignored),
+// high byte 0x04. A game's own FBW never has width 0 or 960.
+static int fbwLooksPatched(u32 fbw) {
+  u32 v = fbw & 0xffffff;
+  return v == ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) ||
+         v == (((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | 960);
+}
+
+#define TGT_IGNORED 1
+#define TGT_RESENT 2  // re-sent list, original words from fbmap
+#define TGT_UNKNOWN 4 // re-sent list, original no longer in fbmap
+
+// Current render target; persists across lists like the GE register.
+static struct {
+  u32 off, width, fmt, flags;
+} cur_tgt = { 0, 0, 0, TGT_UNKNOWN };
+
+// Every render target seen this session (VRAM offset, width, format).
+#define RT_MAX 32
+typedef struct {
+  u32 off, width, fmt, ignored, pairs, first_s, last_s;
+} RtEntry;
+static RtEntry rt_seen[RT_MAX];
+static u32 rt_count, rt_full, rt_gen;
+
+static void rtNote(u32 off, u32 width, u32 fmt, int ignored, u32 now) {
+  u32 i;
+  RtEntry *e;
+  for (i = 0; i < rt_count; i++) {
+    e = &rt_seen[i];
+    if (e->off == off && e->width == width && e->fmt == fmt) {
+      e->pairs++;
+      e->last_s = now;
+      if (ignored)
+        e->ignored = 1;
+      return;
+    }
+  }
+  if (rt_count == RT_MAX) {
+    rt_full++;
+    return;
+  }
+  e = &rt_seen[rt_count++];
+  e->off = off;
+  e->width = width;
+  e->fmt = fmt;
+  e->ignored = ignored;
+  e->pairs = 1;
+  e->first_s = e->last_s = now;
+  rt_gen++;
+}
+
+// Called when a FRAMEBUFPTR/FRAMEBUFWIDTH pair is complete, after
+// patchGeList has written its final words.
+static void diagTarget(u32 fbp, u32 fbw, u32 *fbw_addr, int ignored) {
+  u32 slot = ((u32)fbw_addr >> 2) & (FBMAP_SIZE - 1);
+  u32 fmt = game_fb_format;
+  u32 flags = ignored ? TGT_IGNORED : 0;
+
+  if (!diag_enabled)
+    return;
+
+  if (fbmap[slot].addr == (u32)fbw_addr && fbmap[slot].written == fbw) {
+    fbp = fbmap[slot].fbp;
+    fbw = fbmap[slot].fbw;
+    fmt = fbmap[slot].fmt;
+    flags |= TGT_RESENT;
+  } else if (fbwLooksPatched(fbw)) {
+    cur_tgt.off = 0xffffff;
+    cur_tgt.width = fbw & 0xffff;
+    cur_tgt.fmt = 0;
+    cur_tgt.flags = flags | TGT_UNKNOWN;
+    return;
+  } else {
+    fbmap[slot].addr = (u32)fbw_addr;
+    fbmap[slot].fbp = fbp;
+    fbmap[slot].fbw = fbw;
+    fbmap[slot].fmt = fmt;
+  }
+  fbmap[slot].written = *fbw_addr;
+
+  cur_tgt.off = fbp & 0xffffff;
+  cur_tgt.width = fbw & 0xffff;
+  cur_tgt.fmt = fmt;
+  cur_tgt.flags = flags;
+  rtNote(cur_tgt.off, cur_tgt.width, fmt, ignored, diagNow());
+}
+
+// Registry target holding a texture address (fake or real VRAM), with the
+// offset into it. Target height is unknown: 272 lines are assumed, so a
+// large offset can be an ordinary texture stored after a small target.
+static int rtFind(u32 tex, u32 *delta) {
+  static u32 cached_tex = 0xffffffff, cached_gen = 0xffffffff, cached_delta;
+  static int cached = -1;
+  u32 off, i;
+  int best = -1;
+
+  if (tex == cached_tex && rt_gen == cached_gen) {
+    *delta = cached_delta;
+    return cached;
+  }
+
+  if ((tex & 0x0fc00000) == FAKE_VRAM)
+    off = tex & 0x3fffff;
+  else if ((tex & 0x0f000000) == 0x04000000)
+    off = tex & 0x1fffff;
+  else
+    off = 0xffffffff;
+
+  if (off != 0xffffffff) {
+    for (i = 0; i < rt_count; i++) {
+      u32 w = rt_seen[i].width ? rt_seen[i].width : 512;
+      u32 size = w * (rt_seen[i].fmt == GE_FORMAT_8888 ? 4 : 2) * 272;
+      if (off >= rt_seen[i].off && off < rt_seen[i].off + size &&
+          (best < 0 || rt_seen[i].off > rt_seen[best].off))
+        best = i;
+    }
+  }
+
+  cached_tex = tex;
+  cached_gen = rt_gen;
+  cached = best;
+  cached_delta = best >= 0 ? off - rt_seen[best].off : 0;
+  *delta = cached_delta;
+  return best;
+}
+
+// A texture that really reads a render target starts at it or has the same
+// row stride in bytes (counted in nibbles: CLUT4 is half a byte per texel).
+// Filters out textures uploaded after a target and inside the 272-line guess.
+static int rtSampled(int r, u32 delta, u32 bufw, u32 tfmt) {
+  static const u8 tex_nibbles[8] = { 4, 4, 4, 8, 1, 2, 4, 8 };
+  if (r < 0)
+    return 0;
+  if (delta == 0)
+    return 1;
+  return tfmt < 8 &&
+         bufw * tex_nibbles[tfmt] == rt_seen[r].width * (rt_seen[r].fmt == GE_FORMAT_8888 ? 8 : 4);
+}
+
+enum { DK_DROP_FB, DK_DROP_TEX, DK_KEPT_RT, DK_KEPT_MAP, DK_KEPT };
+
+#define DIAG_MAX 96
+typedef struct {
+  // key
+  u32 tgt_off, tex;
+  u16 tgt_width, bufw;
+  u8 kind, tgt_fmt, tfmt, tmode, through;
+  // last seen
+  u8 tgt_flags;
+  s8 rt_idx;
+  u32 rt_delta, texsize, texfunc, blend, vtype;
+  u32 count, first_s, last_s;
+} DiagEntry;
+static DiagEntry diag[DIAG_MAX];
+static u32 diag_count, diag_full, diag_dirty;
+static int diag_last = -1;
+
+static int diagMatch(const DiagEntry *e, const DiagEntry *k) {
+  return e->kind == k->kind && e->tgt_off == k->tgt_off && e->tgt_width == k->tgt_width &&
+         e->tgt_fmt == k->tgt_fmt && e->tex == k->tex && e->bufw == k->bufw &&
+         e->tfmt == k->tfmt && e->tmode == k->tmode && e->through == k->through;
+}
+
+// kind: DK_DROP_FB / DK_DROP_TEX for a dropped draw, DK_KEPT for one that is
+// drawn (recorded only if it samples a known target or uses env/proj mapping).
+static void diagDraw(int kind) {
+  DiagEntry k;
+  DiagEntry *e = NULL;
+  u32 tme, tex = 0, bufw = 0, tfmt = 0, tmode = 0, delta = 0, i;
+  int r = -1;
+
+  if (!diag_enabled)
+    return;
+
+  tme = ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1;
+  if (tme) {
+    tex = ((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_TEXADDR0] & 0xffffff);
+    bufw = ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0xffff;
+    tfmt = ge_shadow[GE_CMD_TEXFORMAT] & 0xf;
+    tmode = ge_shadow[GE_CMD_TEXMAPMODE] & 3;
+    r = rtFind(tex, &delta);
+  }
+
+  if (kind == DK_KEPT) {
+    int sampled = tme && rtSampled(r, delta, bufw, tfmt);
+    if (!tme || (!sampled && tmode == 0))
+      return;
+    kind = sampled ? DK_KEPT_RT : DK_KEPT_MAP;
+  }
+
+  k.kind = kind;
+  k.tgt_off = cur_tgt.off;
+  k.tgt_width = cur_tgt.width;
+  k.tgt_fmt = cur_tgt.fmt;
+  k.tex = tex;
+  k.bufw = bufw;
+  k.tfmt = tfmt;
+  k.tmode = tmode;
+  k.through = (ge_shadow[GE_CMD_VERTEXTYPE] & GE_VTYPE_THROUGH_MASK) != 0;
+
+  if (diag_last >= 0 && diagMatch(&diag[diag_last], &k)) {
+    e = &diag[diag_last];
+  } else {
+    for (i = 0; i < diag_count; i++) {
+      if (diagMatch(&diag[i], &k)) {
+        e = &diag[i];
+        diag_last = i;
+        break;
+      }
+    }
+  }
+
+  if (!e) {
+    if (diag_count == DIAG_MAX) {
+      diag_full++;
+      return;
+    }
+    diag_last = diag_count;
+    e = &diag[diag_count++];
+    *e = k;
+    e->count = 0;
+    e->first_s = diagNow();
+  }
+
+  e->count++;
+  e->last_s = diagNow();
+  e->tgt_flags = cur_tgt.flags;
+  e->rt_idx = r;
+  e->rt_delta = delta;
+  e->texsize = ge_shadow[GE_CMD_TEXSIZE0];
+  e->texfunc = ge_shadow[GE_CMD_TEXFUNC];
+  e->blend = ((ge_shadow[GE_CMD_ALPHABLENDENABLE] & 1) << 28) |
+             ((ge_shadow[GE_CMD_LIGHTINGENABLE] & 1) << 24) | (ge_shadow[GE_CMD_BLENDMODE] & 0xffffff);
+  e->vtype = ge_shadow[GE_CMD_VERTEXTYPE];
+  diag_dirty = 1;
+}
+
+// Dump file writer: one open/close per dump, written in 2 KB chunks.
+static char dump_buf[2048];
+static u32 dump_len;
+static SceUID dump_fd = -1;
+
+static void dumpFlush(void) {
+  if (dump_fd >= 0 && dump_len)
+    sceIoWrite(dump_fd, dump_buf, dump_len);
+  dump_len = 0;
+}
+
+static void dumpAppend(const char *s) {
+  u32 n = strlen(s);
+  if (dump_len + n > sizeof(dump_buf))
+    dumpFlush();
+  memcpy(dump_buf + dump_len, s, n);
+  dump_len += n;
+}
+
+#define dumpf(...) \
+do { \
+  char line_[200]; \
+  snprintf(line_, sizeof(line_), __VA_ARGS__); \
+  dumpAppend(line_); \
+} while (0)
+
+static void diagDump(void) {
+  static const char *const kind_names[] = { "drop-fb ", "drop-tex", "kept-rt ", "kept-map" };
+  static const char *const map_names[] = { "uv", "proj", "env", "m3" };
+  static u32 last_dump = 0;
+  static int dump_logged = 0;
+  char path[64];
+  u32 now = sceKernelGetSystemTimeLow(), i;
+  int k1;
+
+  if (!diag_enabled || !diag_dirty || (u32)(now - last_dump) < 10000000U)
+    return;
+  last_dump = now;
+  diag_dirty = 0;
+
+  snprintf(path, sizeof(path), "%s%s.txt", RT_LOG_PREFIX, game_id[0] ? game_id : "unknown");
+
+  k1 = pspSdkSetK1(0);
+  dump_fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+  if (dump_fd >= 0) {
+    dump_len = 0;
+    dumpf("GePatchDev %s render-target dump, game %s, t=%us (rewritten every 10 s while it changes)\n",
+          GEPATCH_DEV_VERSION, game_id[0] ? game_id : "?", (unsigned int)diagNow());
+    dumpf("fb fmt 0=565 1=5551 2=4444 3=8888; tex fmt adds 4=clut4 5=clut8 6=clut16 7=clut32 8-10=dxt\n");
+    dumpf("drop-fb: dropped, draws to an ignored target. drop-tex: dropped, samples a target of the same list.\n");
+    dumpf("kept-rt: drawn, samples a target seen before (at its start or with its row stride).\n");
+    dumpf("in=target+offset: texture lies in that target (272 lines assumed, so drop-* may be loose).\n");
+    dumpf("kept-map: drawn, env/proj texture mapping. tgt lost=original word lost, r=from a re-sent list.\n");
+    dumpf("ab=blend on, lt=lighting, bm=blendmode, tf=texfunc, vt=vertex type, n=draws, t=first-last s\n");
+    dumpf("\ntargets (%u, %u not recorded):\n", (unsigned int)rt_count, (unsigned int)rt_full);
+    for (i = 0; i < rt_count; i++) {
+      RtEntry *e = &rt_seen[i];
+      dumpf("  %06x/%u/f%u %s pairs=%u t=%u-%u\n", (unsigned int)e->off, (unsigned int)e->width,
+            (unsigned int)e->fmt, e->ignored ? "IGNORED" : "drawn", (unsigned int)e->pairs,
+            (unsigned int)e->first_s, (unsigned int)e->last_s);
+    }
+    dumpf("\ndraws (%u keys, %u not recorded):\n", (unsigned int)diag_count, (unsigned int)diag_full);
+    for (i = 0; i < diag_count; i++) {
+      DiagEntry *e = &diag[i];
+      char tgt[24], in[24];
+      if (e->tgt_flags & TGT_UNKNOWN)
+        snprintf(tgt, sizeof(tgt), "lost/%u", (unsigned int)e->tgt_width);
+      else
+        snprintf(tgt, sizeof(tgt), "%06x/%u/f%u%s", (unsigned int)e->tgt_off,
+                 (unsigned int)e->tgt_width, (unsigned int)e->tgt_fmt,
+                 (e->tgt_flags & TGT_RESENT) ? "r" : "");
+      if (e->rt_idx >= 0)
+        snprintf(in, sizeof(in), " in=%06x+%x", (unsigned int)rt_seen[(int)e->rt_idx].off,
+                 (unsigned int)e->rt_delta);
+      else
+        in[0] = 0;
+      if (e->tex)
+        dumpf("  %s tgt=%s tex=%08x/%u/f%u %ux%u map=%s%s %s", kind_names[e->kind], tgt,
+              (unsigned int)e->tex, (unsigned int)e->bufw, (unsigned int)e->tfmt,
+              1u << (e->texsize & 0xf), 1u << ((e->texsize >> 8) & 0xf), map_names[e->tmode], in,
+              e->through ? "2d" : "3d");
+      else
+        dumpf("  %s tgt=%s untextured %s", kind_names[e->kind], tgt, e->through ? "2d" : "3d");
+      dumpf(" tf=%06x ab=%u lt=%u bm=%06x vt=%06x n=%u t=%u-%u\n", (unsigned int)e->texfunc,
+            (unsigned int)(e->blend >> 28), (unsigned int)((e->blend >> 24) & 1),
+            (unsigned int)(e->blend & 0xffffff), (unsigned int)e->vtype, (unsigned int)e->count,
+            (unsigned int)e->first_s, (unsigned int)e->last_s);
+    }
+    dumpFlush();
+    sceIoClose(dump_fd);
+    dump_fd = -1;
+  }
+  pspSdkSetK1(k1);
+
+  if (!dump_logged) {
+    dump_logged = 1;
+    log("rt dump -> %s\n", path);
+  }
+}
 
 int checkAddress(u32 addr) {
   addr &= 0x0fffffff;
@@ -565,6 +935,7 @@ void patchGeList(u32 *list, u32 *stall) {
     u32 data = op & 0xffffff;
 
     state.ge_cmd[cmd] = data;
+    ge_shadow[cmd] = data;
 
     switch (cmd) {
       // Skip matrix data
@@ -727,9 +1098,11 @@ void patchGeList(u32 *list, u32 *stall) {
             stats.nop_fb++;
           else
             stats.nop_tex++;
+          diagDraw(state.ignore_framebuf ? DK_DROP_FB : DK_DROP_TEX);
           *list = 0;
           break;
         }
+        diagDraw(DK_KEPT);
 
         native_frame_ready = 1;
 
@@ -778,9 +1151,11 @@ void patchGeList(u32 *list, u32 *stall) {
             stats.nop_fb++;
           else
             stats.nop_tex++;
+          diagDraw(state.ignore_framebuf ? DK_DROP_FB : DK_DROP_TEX);
           *list = 0;
           break;
         }
+        diagDraw(DK_KEPT);
 
         if (data & 0xffff)
           native_frame_ready = 1;
@@ -940,6 +1315,8 @@ exit_loop:
                 (unsigned int)game_fb_format, state.ignore_framebuf ? "IGNORED" : "drawn");
 
           insertFramebuf(state.framebuf, 0x400);
+          diagTarget(state.framebufptr, state.framebufwidth, state.framebufwidth_addr,
+                     state.ignore_framebuf);
 
           state.framebufptr = 0;
           state.framebufwidth = 0;
@@ -1166,6 +1543,7 @@ static void logGameInfo(void) {
     }
   }
 
+  memcpy(game_id, id, sizeof(game_id));
   log("game id=%s apitype=0x%x boot=%s\n", id[0] ? id : "?", sceKernelInitApitype(),
       init ? init : "?");
 }
@@ -1184,9 +1562,10 @@ static void reportStats(void) {
   if ((u32)(now - last_report) < period)
     return;
 
-  log("stats %us lists=%u heads=%u stalls=%u prims=%u nopfb=%u noptex=%u 2d=%u "
+  log("stats t=%u %us lists=%u heads=%u stalls=%u prims=%u nopfb=%u noptex=%u 2d=%u "
       "screen=%u resent=%u evict=%u copies=%u flips=%u ovf=%u video=%d\n",
-      (unsigned int)((now - last_report) / 1000000U), (unsigned int)stats.lists,
+      (unsigned int)diagNow(), (unsigned int)((now - last_report) / 1000000U),
+      (unsigned int)stats.lists,
       (unsigned int)stats.heads, (unsigned int)stats.stalls, (unsigned int)stats.prims,
       (unsigned int)stats.nop_fb, (unsigned int)stats.nop_tex, (unsigned int)stats.through,
       (unsigned int)stats.screen, (unsigned int)stats.resent, (unsigned int)stats.evict,
@@ -1210,6 +1589,7 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
 
   stats.flips++;
   reportStats();
+  diagDump();
 
   if (firstSeen(&seen_display, (u32)topaddr ^ ((u32)bufferwidth << 1) ^ (u32)pixelformat))
     log("display buffer %08x width=%d fmt=%d\n", (unsigned int)topaddr, bufferwidth, pixelformat);
@@ -1316,6 +1696,7 @@ static void patchSyscall(const char *name, void *original, void *replacement) {
 
 int module_start(SceSize args, void *argp) {
   SceCtrlData pad;
+  diag_t0 = sceKernelGetSystemTimeLow();
   sceCtrlPeekBufferPositive(&pad, 1);
   if (pad.Buttons & PSP_CTRL_LTRIGGER) {
     log("GePatchDev %s: L held, disabled for this boot\n", GEPATCH_DEV_VERSION);
@@ -1336,13 +1717,15 @@ int module_start(SceSize args, void *argp) {
   }
   if (pad.Buttons & PSP_CTRL_CIRCLE)
     video_switch = 0;
-  log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log %s\n",
+  log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s\n",
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on");
-  if (pad.Buttons & PSP_CTRL_SQUARE)
+  if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
+    diag_enabled = 0;
+  }
 
   _sceGeEdramGetAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE47E40E4);
   _sceGeEdramGetSize = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1F6752AD);
