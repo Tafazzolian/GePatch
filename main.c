@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev10"
+#define GEPATCH_DEV_VERSION "dev11"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -110,23 +110,30 @@ static int video_fallback = 1;
 //   CIRCLE   = detect video but never switch the display (log only)
 static int video_switch = 1;
 
-// ---- dev10 experiment A (hold D-pad Down at boot) ----
+// ---- Experiment A (hold D-pad Down at boot; dev10, reworked in dev11) ----
 // Ridge Racers renders a 64x64 565 environment map at VRAM offset 0x1fe000
 // every frame and the car's reflection pass (projection mapping) samples
 // it; GePatch dropped both (the target is not 512/960 wide, and real VRAM
 // is full of the native buffers), so race cars show only their dark base
-// pass (STATUS.md Next 1). With Down held, that target is pointed at fake
-// VRAM in RAM (FRAMEBUFWIDTH high byte 0x0A = address 0x0A1fe000, where the
-// game's texture words already look) and drawn at PSP resolution; the
-// reflection pass that samples it is kept. Tests in one run whether Sony's
-// GE emulator accepts a render target in main RAM and whether the env pass
-// is the missing paint. Off in upstream mode and in the XMB.
+// pass. dev10 proved the reflection pass is the cars' paint (livery came
+// back) and that the GE ignores the FRAMEBUFWIDTH high byte: render
+// targets can't be in RAM, the env map was drawn into real VRAM 0x041fe000.
+// dev11, with Down held: the native depth buffer starts 4 KB lower
+// (0x040FF000, ending at 0x1FE000), so real VRAM 0x1FE000-0x200000 is free
+// for the env map at the game's own offset, drawn at PSP resolution; the
+// texture words that sample it (game address 0x0A1fe000 in fake VRAM) get
+// high byte 0x04 so the reflection reads it there. Default boot unchanged.
+// Off in upstream mode and in the XMB.
 static int env_ram = 0;
 #define ENV_FBP 0x1fe000 // target offset as the game sets it (dev8/dev9 dumps)
 #define ENV_W 64
 #define ENV_BYTES (ENV_W * 64 * 2)
-#define ENV_RAM_ADDR (FAKE_VRAM | ENV_FBP)
-#define ENV_PATTERN 0xF81FF81F // magenta in 565: shows up if the GE never writes there
+#define ENV_RAM_ADDR (FAKE_VRAM | ENV_FBP)   // where the game's texture words point
+#define ENV_VRAM_ADDR (0x04000000 | ENV_FBP) // where the GE draws it
+#define ENV_DEPTH 0x040FF000 // native depth with experiment A: ends at 0x1FE000
+#define ENV_PATTERN 0xF81FF81F // magenta in 565: shows up if the env pass never draws
+// Native depth buffer (ZBUFPTR is rewritten to it).
+static u32 depth_base = VRAM_DEPTH_BUFFER_OFFSET;
 // Env target is the current render target (GE register: persists across lists).
 static int env_now = 0;
 // Set when the target switches from env to another; the next draw logs its state.
@@ -134,10 +141,12 @@ static int env_left = 0;
 // OFFSETX/Y: the game's value and the word the GE holds (1/16 pixel).
 static u32 ofs_game[2], ofs_cur[2];
 static struct {
-  u32 filled;       // magenta written into both probe regions
+  u32 filled;       // magenta written into the VRAM env map once
   u32 draws3d, draws2d; // draws to the env target since the last report
-  u32 sampled;      // kept draws sampling the env target (reflection pass)
-  u32 last_sum[2];
+  u32 sampled;      // kept draws sampling the env map in VRAM (reflection pass)
+  u32 retex;        // texture words moved from 0x0A1fe000 to 0x041fe000
+  u32 vramtex;      // kept textured draws reading other real VRAM (our 0x04 inherited?)
+  u32 last_sum;
 } envs;
 static SeenSet seen_envdraw, seen_envscreen;
 
@@ -155,9 +164,13 @@ static struct {
 } fbreg[FBREG_MAX];
 static u32 fbreg_count;
 
-// Real VRAM holds GePatch's native color and depth buffers; only the last
-// 8 KB is free. Anything the game reads from or copies into the rest is
-// garbage or corrupts the native picture. Covers the VRAM mirrors too.
+// Real VRAM holds GePatch's native color and depth buffers. Default boot:
+// color 0x000000-0x0FF000, depth 0x100000-0x1FF000 (so this bound also
+// covers 4 KB of free space and misses depth's last 4 KB; STATUS Open
+// threads). Experiment A: depth 0x0FF000-0x1FE000, the bound is exact and
+// 0x1FE000-0x200000 holds the env map. Anything the game reads from or
+// copies into the rest is garbage or corrupts the native picture. Covers
+// the VRAM mirrors too.
 static int inNativeVram(u32 addr) {
   return (addr & 0x0f000000) == 0x04000000 && (addr & 0x1fffff) < 0x1fe000;
 }
@@ -220,7 +233,7 @@ static int fbwLooksPatched(u32 fbw) {
 }
 
 #define TGT_IGNORED 1
-#define TGT_RAM 8     // dev10: env target redirected to fake VRAM in RAM
+#define TGT_RAM 8     // experiment A: env target in real VRAM at PSP res
 #define TGT_RESENT 2  // re-sent list, original words from fbmap
 #define TGT_UNKNOWN 4 // re-sent list, original no longer in fbmap
 
@@ -904,7 +917,7 @@ static void diagDump(void) {
     dumpf("in=target+offset: texture lies in that target (272 lines assumed, so drop-* may be loose).\n");
     dumpf("kept-map: drawn, env/proj texture mapping. tgt lost=original word lost, r=from a re-sent list.\n");
     dumpf("ab=blend on, lt=lighting, bm=blendmode, tf=texfunc, vt=vertex type, n=draws, t=first-last s\n");
-    dumpf("RAM(env): dev10 D-pad Down, target drawn at psp res into 0a1fe000.\n");
+    dumpf("VRAM(env): D-pad Down, target drawn at psp res into real VRAM 041fe000.\n");
     if (CAR_DIAG) {
       dumpf("dev9 tables at the end. texdata/clutdata: 32 words sampled at most once a second, ZERO=all zero,\n");
       dumpf("  first two words in brackets. *=changed between draws of that key (last value shown).\n");
@@ -915,7 +928,7 @@ static void diagDump(void) {
       RtEntry *e = &rt_seen[i];
       dumpf("  %06x/%u/f%u %s pairs=%u t=%u-%u\n", (unsigned int)e->off, (unsigned int)e->width,
             (unsigned int)e->fmt,
-            (e->ignored & TGT_RAM) ? ((e->ignored & TGT_IGNORED) ? "RAM+IGNORED" : "RAM(env)")
+            (e->ignored & TGT_RAM) ? ((e->ignored & TGT_IGNORED) ? "VRAM(env)+IGNORED" : "VRAM(env)")
                                    : e->ignored ? "IGNORED" : "drawn",
             (unsigned int)e->pairs,
             (unsigned int)e->first_s, (unsigned int)e->last_s);
@@ -1111,6 +1124,7 @@ typedef struct {
 
   u32 texbufptr[8];
   u32 texbufwidth[8];
+  u32 *texbufwidth_addr[8];
   u32 framebufptr;
   u32 framebufwidth;
   u32 *framebufptr_addr;
@@ -1380,20 +1394,17 @@ static void restoreGeState(void) {
 
 // ---- dev10 experiment A helpers ----
 
-// First env target seen: fill the RAM target and the free 4 KB at the end
-// of real VRAM (where env rows 32-63 land if the GE ignores the address
-// high byte) with magenta, so envReport can tell which one the GE writes.
+// First env target seen: fill the VRAM env map with magenta, so a pass that
+// never draws shows as magenta reflections (and as map=32/32 in envReport).
 static void envFill(void) {
   u32 i;
   if (envs.filled)
     return;
   envs.filled = 1;
   for (i = 0; i < ENV_BYTES; i += 4)
-    *(volatile u32 *)((ENV_RAM_ADDR | 0x40000000) + i) = ENV_PATTERN;
-  for (i = 0; i < 0x1000; i += 4)
-    *(volatile u32 *)(0x441ff000 + i) = ENV_PATTERN;
-  log("envram t=%u: first env target; 0a1fe000 (8 KB) and VRAM tail 041ff000 (4 KB) set to magenta\n",
-      (unsigned int)diagNow());
+    *(volatile u32 *)((ENV_VRAM_ADDR | 0x40000000) + i) = ENV_PATTERN;
+  log("envmap t=%u: first env target; VRAM 041fe000 (8 KB) set to magenta, depth at %08x\n",
+      (unsigned int)diagNow(), (unsigned int)depth_base);
 }
 
 // Viewport/scissor the GE holds now, as PSP-style pixels.
@@ -1433,37 +1444,45 @@ static void envDraw(void) {
     env_left = 0;
     envLogState("after env"); // want the main pass: 480/-272, 480/272, 959,543
   }
-  if ((ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1) &&
-      (((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_TEXADDR0] & 0xffffff)) ==
-          ENV_RAM_ADDR)
-    envs.sampled++;
+  if (ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1) {
+    // The address the GE uses: the words as written (ours where rewritten).
+    u32 tex = ((last_patched_word[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) |
+              (last_patched_word[GE_CMD_TEXADDR0] & 0xffffff);
+    if (tex == ENV_VRAM_ADDR) {
+      envs.sampled++;
+    } else if ((tex & 0x0f000000) == 0x04000000) {
+      // A texture in real VRAM: either the game's own (dropped by default
+      // if it is in the native buffers) or one that set only TEXADDR0 and
+      // inherited our 0x04 high byte (would read VRAM instead of RAM).
+      envs.vramtex++;
+      if (firstSeen(&seen_fbtex, tex ^ 0x80000000))
+        log("envmap: kept draw reads real VRAM %08x (inherited high byte?)\n", (unsigned int)tex);
+    }
+  }
 }
 
-// With the stats line: draws to and from the env target, and whether the
-// magenta in RAM / in the VRAM tail is still there (sum changes = redrawn).
+// With the stats line: draws to and from the env map, texture words moved,
+// draws reading other real VRAM, and whether the VRAM env map is redrawn
+// (magenta left / sum changes between reports).
 static void envReport(void) {
-  u32 i, w, magenta[2] = { 0, 0 }, sum[2] = { 0, 0 };
+  u32 i, w, magenta = 0, sum = 0;
 
   if (!env_ram)
     return;
   if (envs.filled) {
     for (i = 0; i < 32; i++) {
-      w = *(volatile u32 *)((ENV_RAM_ADDR | 0x40000000) + i * 252); // diagonal over 8 KB
-      magenta[0] += w == ENV_PATTERN;
-      sum[0] = ((sum[0] << 1) | (sum[0] >> 31)) ^ w;
-      w = *(volatile u32 *)(0x441ff000 + i * 124); // diagonal over 4 KB
-      magenta[1] += w == ENV_PATTERN;
-      sum[1] = ((sum[1] << 1) | (sum[1] >> 31)) ^ w;
+      w = *(volatile u32 *)((ENV_VRAM_ADDR | 0x40000000) + i * 252); // diagonal over 8 KB
+      magenta += w == ENV_PATTERN;
+      sum = ((sum << 1) | (sum >> 31)) ^ w;
     }
   }
-  log("envram t=%u 3d=%u 2d=%u refl=%u ram=%u/32 %08x%s tail=%u/32 %08x%s\n",
+  log("envmap t=%u 3d=%u 2d=%u refl=%u retex=%u vramtex=%u map=%u/32 %08x%s\n",
       (unsigned int)diagNow(), (unsigned int)envs.draws3d, (unsigned int)envs.draws2d,
-      (unsigned int)envs.sampled, (unsigned int)magenta[0], (unsigned int)sum[0],
-      envs.filled && sum[0] != envs.last_sum[0] ? " changed" : "", (unsigned int)magenta[1],
-      (unsigned int)sum[1], envs.filled && sum[1] != envs.last_sum[1] ? " changed" : "");
-  envs.last_sum[0] = sum[0];
-  envs.last_sum[1] = sum[1];
-  envs.draws3d = envs.draws2d = envs.sampled = 0;
+      (unsigned int)envs.sampled, (unsigned int)envs.retex, (unsigned int)envs.vramtex,
+      (unsigned int)magenta, (unsigned int)sum,
+      envs.filled && sum != envs.last_sum ? " changed" : "");
+  envs.last_sum = sum;
+  envs.draws3d = envs.draws2d = envs.sampled = envs.retex = envs.vramtex = 0;
 }
 
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
@@ -1853,8 +1872,8 @@ exit_loop:
         // dev2 recovered the original words through the patch table; that
         // misfires because the word written here (ptr 0) is also a normal
         // game value. Upstream behaviour: a re-sent list reads ptr 0.
-        // dev10 (env_ram): the env target's words are written as soon as
-        // they are walked (offset kept, high byte 0x0A), so a pair split
+        // Experiment A: the env target's words are written as soon as
+        // they are walked (offset kept, high byte 0x04), so a pair split
         // over two stall chunks never runs with a wrong half; corrected
         // below if the pair turns out to be another target.
         if (cmd == GE_CMD_FRAMEBUFPTR) {
@@ -1865,7 +1884,7 @@ exit_loop:
         } else {
           u16 pitch = (op & 0xffff) != 512 ? (op & 0xffff) : 960;
           if (env_ram && pitch == ENV_W)
-            *list = (cmd << 24) | ((FAKE_VRAM >> 24) << 16) | ENV_W;
+            *list = (cmd << 24) | ((ENV_VRAM_ADDR >> 24) << 16) | ENV_W;
           else
             *list = (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch;
           state.framebufwidth = op;
@@ -1883,7 +1902,7 @@ exit_loop:
 
           if (env) {
             *state.framebufptr_addr = (GE_CMD_FRAMEBUFPTR << 24) | ENV_FBP;
-            *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((FAKE_VRAM >> 24) << 16) | ENV_W;
+            *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((ENV_VRAM_ADDR >> 24) << 16) | ENV_W;
             last_patched_word[GE_CMD_FRAMEBUFPTR] = *state.framebufptr_addr;
             last_patched_word[GE_CMD_FRAMEBUFWIDTH] = *state.framebufwidth_addr;
             state.ignore_framebuf = 0;
@@ -1909,7 +1928,7 @@ exit_loop:
           if (firstSeen(&seen_framebuf, fbp ^ (pitch << 20)))
             log("framebuf ptr=%06x width=%u fmt=%u %s\n", (unsigned int)fbp, (unsigned int)pitch,
                 (unsigned int)game_fb_format,
-                env ? "RAM 0a1fe000 (env, psp res)" : state.ignore_framebuf ? "IGNORED" : "drawn");
+                env ? "VRAM 041fe000 (env, psp res)" : state.ignore_framebuf ? "IGNORED" : "drawn");
 
           // The env target is real now: draws sampling it are kept.
           if (!env)
@@ -1925,11 +1944,11 @@ exit_loop:
       }
 
       case GE_CMD_ZBUFPTR:
-        *list = (cmd << 24) | (VRAM_DEPTH_BUFFER_OFFSET & 0xffffff);
+        *list = (cmd << 24) | (depth_base & 0xffffff);
         break;
 
       case GE_CMD_ZBUFWIDTH:
-        *list = (cmd << 24) | ((VRAM_DEPTH_BUFFER_OFFSET >> 24) << 16) | PITCH;
+        *list = (cmd << 24) | ((depth_base >> 24) << 16) | PITCH;
         break;
 
       case GE_CMD_TEXADDR0:
@@ -1956,11 +1975,25 @@ exit_loop:
         } else {
           index = cmd - GE_CMD_TEXBUFWIDTH0;
           state.texbufwidth[index] = op;
+          state.texbufwidth_addr[index] = list;
         }
 
         if (state.texbufptr[index] && state.texbufwidth[index]) {
           u32 texaddr = ((state.texbufwidth[index] & 0x0f0000) << 8) | (state.texbufptr[index] & 0xffffff);
-          if (texaddr != state.framebuf && findFramebuf(texaddr) >= 0) {
+          if (env_ram && (texaddr == ENV_RAM_ADDR || texaddr == ENV_VRAM_ADDR)) {
+            // Experiment A: sample the env map where the GE draws it (a
+            // re-sent list already holds 0x041fe000).
+            u32 *tbw = state.texbufwidth_addr[index];
+            u32 word = (*tbw & 0xff00ffff) | ((ENV_VRAM_ADDR >> 24) << 16);
+            if (*tbw != word) {
+              *tbw = word;
+              envs.retex++;
+            }
+            last_patched_word[GE_CMD_TEXBUFWIDTH0 + index] = word;
+            state.ignore_texture = 0;
+            if (firstSeen(&seen_fbtex, texaddr))
+              log("texture %08x is the env map: reads VRAM 041fe000\n", (unsigned int)texaddr);
+          } else if (texaddr != state.framebuf && findFramebuf(texaddr) >= 0) {
             state.ignore_texture = 1;
             if (firstSeen(&seen_fbtex, texaddr))
               log("texture %08x is a render target: its draws are dropped\n", (unsigned int)texaddr);
@@ -2317,14 +2350,16 @@ int module_start(SceSize args, void *argp) {
   }
   if (pad.Buttons & PSP_CTRL_CIRCLE)
     video_switch = 0;
-  // dev10 experiment A: D-pad Down (Up wins; never in the XMB).
-  if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen)
+  // Experiment A: D-pad Down (Up wins; never in the XMB).
+  if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     env_ram = 1;
-  log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s, envram %s\n",
+    depth_base = ENV_DEPTH;
+  }
+  log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s, envmap %s\n",
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down)" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), depth 040ff000" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
