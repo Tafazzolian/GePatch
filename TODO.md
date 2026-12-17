@@ -1,4 +1,13 @@
-dev15 (sha256 ea2b3157…a5bcd) **installed 2026-12-17**, untested; dev14 backed up to `../vita-backup/2026-12-17-dev14/`.
+**dev15 crashed Adrenaline on its first boot (2026-12-17); dev14 is back on the Vita** (STATUS Next 3, "dev15 result"). The dev15 test plan below is on hold until a dev15b is approved and built.
+
+[owner] Recovery:
+1. Restart the Vita completely (hold Power → Restart, or Power Off and on). If your setup needs it, re-enable HENkaku first.
+2. Start Adrenaline. Does it reach the XMB?
+3. Launch Ridge Racers with no button held for about 30 s (dev14). Does it boot?
+4. If step 2 still fails after a restart, it is not GePatch (GePatch isn't loaded in the XMB). Tell the agent before changing anything (Adrenaline 8's install files were unchanged by the crash, checked 2026-12-17).
+[owner] Decide: build dev15b (STATUS Next 3 proposal)?
+
+---
 
 [owner] How to test dev15 (STATUS Last change, Next 3):
 1. Ridge Racers, normal launch (no button): one race. Photos at about 0'05"-0'10" and at about 0'30". Keep racing for at least 1 minute after the race starts (the one-frame capture runs once, about 35 s after the race scene begins).
