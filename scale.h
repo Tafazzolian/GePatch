@@ -72,16 +72,22 @@ static inline unsigned int scaleViewportCenter(unsigned int data) {
  * 2x+1. Both clamp to the native buffer, so a full-screen corner stays put
  * when it is scaled again.
  */
-static inline unsigned int scaleCorner(unsigned int data, int far_corner) {
+/* max_y: last native row a pass may touch (dev12 keeps the bottom rows
+ * free for Ridge Racers' env map; NATIVE_H - 1 otherwise). */
+static inline unsigned int scaleCornerMax(unsigned int data, int far_corner, unsigned int max_y) {
   unsigned int x = data & 0x3ff;
   unsigned int y = (data >> 10) & 0x3ff;
   x = 2 * x + (far_corner ? 1 : 0);
   y = 2 * y + (far_corner ? 1 : 0);
   if (x > NATIVE_W - 1)
     x = NATIVE_W - 1;
-  if (y > NATIVE_H - 1)
-    y = NATIVE_H - 1;
+  if (y > max_y)
+    y = max_y;
   return (data & 0xf00000) | (y << 10) | x;
+}
+
+static inline unsigned int scaleCorner(unsigned int data, int far_corner) {
+  return scaleCornerMax(data, far_corner, NATIVE_H - 1);
 }
 
 /* ---- Re-sent list detection ----
@@ -167,8 +173,8 @@ static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int 
  * list in the plugin); it only orders entries for eviction. *out receives
  * the word to store.
  */
-static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigned int addr,
-                                  unsigned int word, unsigned int *out) {
+static inline int scaleScreenWordMax(PatchEntry *table, unsigned int clock, unsigned int addr,
+                                     unsigned int word, unsigned int max_y, unsigned int *out) {
   unsigned int cmd = word >> 24;
   unsigned int data = word & 0xffffff;
   unsigned int new_data;
@@ -195,11 +201,11 @@ static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigne
       break;
     case GE_CMD_REGION1:
     case GE_CMD_SCISSOR1:
-      new_data = scaleCorner(data, 0);
+      new_data = scaleCornerMax(data, 0, max_y);
       break;
     case GE_CMD_REGION2:
     case GE_CMD_SCISSOR2:
-      new_data = scaleCorner(data, 1);
+      new_data = scaleCornerMax(data, 1, max_y);
       break;
     default:
       *out = word;
@@ -208,6 +214,11 @@ static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigne
 
   *out = (cmd << 24) | (new_data & 0xffffff);
   return patchStore(table, addr, *out, word, clock) ? SCREEN_EVICTED : SCREEN_SCALED;
+}
+
+static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigned int addr,
+                                  unsigned int word, unsigned int *out) {
+  return scaleScreenWordMax(table, clock, addr, word, NATIVE_H - 1, out);
 }
 
 /* The game's own word behind `word` at `addr`: the recorded original when

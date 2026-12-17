@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev11"
+#define GEPATCH_DEV_VERSION "dev12"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -118,22 +118,40 @@ static int video_switch = 1;
 // pass. dev10 proved the reflection pass is the cars' paint (livery came
 // back) and that the GE ignores the FRAMEBUFWIDTH high byte: render
 // targets can't be in RAM, the env map was drawn into real VRAM 0x041fe000.
-// dev11, with Down held: the native depth buffer starts 4 KB lower
-// (0x040FF000, ending at 0x1FE000), so real VRAM 0x1FE000-0x200000 is free
-// for the env map at the game's own offset, drawn at PSP resolution; the
-// texture words that sample it (game address 0x0A1fe000 in fake VRAM) get
-// high byte 0x04 so the reflection reads it there. Default boot unchanged.
-// Off in upstream mode and in the XMB.
+// dev11 moved the native depth buffer 4 KB down to make room: the emulator
+// seems to align it to 8 KB (depth over the colour buffer's last rows: a
+// noisy line and slowdowns in LocoRoco/Killzone), and cars got green/yellow
+// artifacts. dev12, with Down held: depth stays at 0x04100000; the env map
+// is drawn at PSP resolution at the game's own offset 0x1FE000, which
+// overlaps only the depth buffer's last rows (row 541 from x=832 on), and
+// every scaled pass is limited to native rows 0-540 (ENV_MAX_Y), so nothing
+// writes depth there; the bottom 3 rows of the screen stay black. Texture
+// words that sample the env map (game address 0x0A1fe000 in fake VRAM) get
+// high byte 0x04 so the reflection reads it in VRAM. Default boot
+// unchanged. Off in upstream mode and in the XMB.
 static int env_ram = 0;
 #define ENV_FBP 0x1fe000 // target offset as the game sets it (dev8/dev9 dumps)
 #define ENV_W 64
 #define ENV_BYTES (ENV_W * 64 * 2)
 #define ENV_RAM_ADDR (FAKE_VRAM | ENV_FBP)   // where the game's texture words point
 #define ENV_VRAM_ADDR (0x04000000 | ENV_FBP) // where the GE draws it
-#define ENV_DEPTH 0x040FF000 // native depth with experiment A: ends at 0x1FE000
+#define ENV_MAX_Y 540 // last native row scaled passes may touch with experiment A
 #define ENV_PATTERN 0xF81FF81F // magenta in 565: shows up if the env pass never draws
-// Native depth buffer (ZBUFPTR is rewritten to it).
+// Native depth buffer (ZBUFPTR is rewritten to it; dev11 moved it, dev12 not).
 static u32 depth_base = VRAM_DEPTH_BUFFER_OFFSET;
+// Last native row of scaled scissor/region corners.
+static u32 max_row = HEIGHT - 1;
+
+// dev12: order of render-target switches, clears and flips over two frames
+// of a race, for the copy-to-RAM alternative (does the env pass come before
+// the main scene's clear?). 0 idle, 1 armed (starts at the next flip),
+// 2 recording, 3 done.
+#define ORD_MAX 60
+static struct {
+  u32 a; // (type << 24) | value: 'T' target offset, 'C' clear flags, 'F' flip
+  u32 b; // (width << 16) | draws walked since the previous event
+} ord[ORD_MAX];
+static u32 ord_n, ord_state, ord_draws, ord_flips;
 // Env target is the current render target (GE register: persists across lists).
 static int env_now = 0;
 // Set when the target switches from env to another; the next draw logs its state.
@@ -145,6 +163,7 @@ static struct {
   u32 draws3d, draws2d; // draws to the env target since the last report
   u32 sampled;      // kept draws sampling the env map in VRAM (reflection pass)
   u32 retex;        // texture words moved from 0x0A1fe000 to 0x041fe000
+  u32 env_reports;  // reports with env draws (arms the order log at 2)
   u32 vramtex;      // kept textured draws reading other real VRAM (our 0x04 inherited?)
   u32 last_sum;
 } envs;
@@ -1265,7 +1284,7 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
 
   if (env_ram && axis >= 0)
     ofs_game[axis] = screenOriginal(patch_table, (u32)list, word) & 0xffff;
-  result = scaleScreenWord(patch_table, patch_clock, (u32)list, word, &new_word);
+  result = scaleScreenWordMax(patch_table, patch_clock, (u32)list, word, max_row, &new_word);
   if (env_ram && axis >= 0)
     ofs_cur[axis] = new_word & 0xffff;
 
@@ -1403,8 +1422,8 @@ static void envFill(void) {
   envs.filled = 1;
   for (i = 0; i < ENV_BYTES; i += 4)
     *(volatile u32 *)((ENV_VRAM_ADDR | 0x40000000) + i) = ENV_PATTERN;
-  log("envmap t=%u: first env target; VRAM 041fe000 (8 KB) set to magenta, depth at %08x\n",
-      (unsigned int)diagNow(), (unsigned int)depth_base);
+  log("envmap t=%u: first env target; VRAM 041fe000 (8 KB) set to magenta, rows 0-%u\n",
+      (unsigned int)diagNow(), (unsigned int)max_row);
 }
 
 // Viewport/scissor the GE holds now, as PSP-style pixels.
@@ -1482,7 +1501,63 @@ static void envReport(void) {
       (unsigned int)magenta, (unsigned int)sum,
       envs.filled && sum != envs.last_sum ? " changed" : "");
   envs.last_sum = sum;
+  if (envs.draws3d && ++envs.env_reports == 2 && ord_state == 0)
+    ord_state = 1;
   envs.draws3d = envs.draws2d = envs.sampled = envs.retex = envs.vramtex = 0;
+}
+
+static void ordNote(u32 type, u32 value, u32 width) {
+  if (ord_state != 2 || ord_n >= ORD_MAX)
+    return;
+  ord[ord_n].a = (type << 24) | (value & 0xffffff);
+  ord[ord_n].b = (width << 16) | (ord_draws & 0xffff);
+  ord_draws = 0;
+  ord_n++;
+}
+
+// "d<draws> T<offset>/<width>" target switch, "C<flags>" clear (1 colour,
+// 2 alpha/stencil, 4 depth), "F" flip; d = draws walked before the event.
+static void ordFlush(void) {
+  char line[180];
+  u32 i, len = 0;
+  for (i = 0; i < ord_n; i++) {
+    u32 t = ord[i].a >> 24, v = ord[i].a & 0xffffff, d = ord[i].b & 0xffff;
+    if (len == 0)
+      len = snprintf(line, sizeof(line), "order:");
+    if (t == 'T')
+      len += snprintf(line + len, sizeof(line) - len, " d%u T%x/%u", (unsigned int)d,
+                      (unsigned int)v, (unsigned int)(ord[i].b >> 16));
+    else if (t == 'C')
+      len += snprintf(line + len, sizeof(line) - len, " d%u C%x", (unsigned int)d, (unsigned int)v);
+    else
+      len += snprintf(line + len, sizeof(line) - len, " d%u F", (unsigned int)d);
+    if (len > 130 || i == ord_n - 1) {
+      log("%s\n", line);
+      len = 0;
+    }
+  }
+}
+
+// Every 10 s while the env map is in use: its 8 KB (64x64 565) to
+// ms0:/ge_patch_envmap.bin, to look at it (tools/envmap.py).
+// dump_buf: the dev8 dump buffer (diagDump runs before this, never at once).
+static void envDumpMap(void) {
+  static u32 last = 0;
+  u32 now = sceKernelGetSystemTimeLow();
+  SceUID fd;
+  int k1;
+
+  if (!env_ram || !envs.filled || (u32)(now - last) < 10000000U)
+    return;
+  last = now;
+  memcpy(dump_buf, (void *)(ENV_VRAM_ADDR | 0x40000000), ENV_BYTES);
+  k1 = pspSdkSetK1(0);
+  fd = sceIoOpen("ms0:/ge_patch_envmap.bin", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+  if (fd >= 0) {
+    sceIoWrite(fd, dump_buf, ENV_BYTES);
+    sceIoClose(fd);
+  }
+  pspSdkSetK1(k1);
 }
 
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
@@ -1719,6 +1794,8 @@ void patchGeList(u32 *list, u32 *stall) {
       case GE_CMD_PRIM:
       {
         state.has_draws = 1;
+        if (ord_state == 2)
+          ord_draws++;
 
         // Dragon Ball Z Tenkaichi Tag Team uses the same GE list again,
         // therefore NOPing it makes character invisible.
@@ -1924,6 +2001,7 @@ exit_loop:
           if (env_now && !env)
             env_left = 1;
           env_now = env;
+          ordNote('T', fbp, pitch);
 
           if (firstSeen(&seen_framebuf, fbp ^ (pitch << 20)))
             log("framebuf ptr=%06x width=%u fmt=%u %s\n", (unsigned int)fbp, (unsigned int)pitch,
@@ -2052,6 +2130,11 @@ exit_loop:
         break;
       }
 
+      case GE_CMD_CLEARMODE:
+        if (data & 1)
+          ordNote('C', (data >> 8) & 7, 0);
+        break;
+
       // Scale the game's own viewport, offset, scissor and region by 2
       // instead of forcing full screen; see scale.h.
       case GE_CMD_VIEWPORTXSCALE:
@@ -2104,7 +2187,9 @@ void copyFrameBuffer() {
 
   // memcpy((void *)DISPLAY_BUFFER, (void *)VRAM_DRAW_BUFFER_OFFSET, 960*544*2);
   sceGuStart(0, (void *)(RENDER_LIST | 0xA0000000));
-  sceGuCopyImage(PIXELFORMAT, 0, 0, WIDTH, HEIGHT, PITCH,
+  // Experiment A: rows below max_row are never drawn; the display buffer
+  // keeps them black (module_start).
+  sceGuCopyImage(PIXELFORMAT, 0, 0, WIDTH, max_row + 1, PITCH,
                  (void *)VRAM_DRAW_BUFFER_OFFSET,
                  0, 0, PITCH, (void *)DISPLAY_BUFFER);
   sceGuFinish();
@@ -2223,6 +2308,17 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   stats.flips++;
   reportStats();
   diagDump();
+  envDumpMap();
+  if (ord_state == 1) {
+    ord_state = 2;
+    ord_n = ord_draws = ord_flips = 0;
+  } else if (ord_state == 2) {
+    ordNote('F', 0, 0);
+    if (++ord_flips == 2 || ord_n >= ORD_MAX) {
+      ord_state = 3;
+      ordFlush();
+    }
+  }
 
   if (firstSeen(&seen_display, (u32)topaddr ^ ((u32)bufferwidth << 1) ^ (u32)pixelformat))
     log("display buffer %08x width=%d fmt=%d\n", (unsigned int)topaddr, bufferwidth, pixelformat);
@@ -2353,13 +2449,15 @@ int module_start(SceSize args, void *argp) {
   // Experiment A: D-pad Down (Up wins; never in the XMB).
   if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     env_ram = 1;
-    depth_base = ENV_DEPTH;
+    max_row = ENV_MAX_Y;
+    memset((void *)((DISPLAY_BUFFER | 0x40000000) + (ENV_MAX_Y + 1) * PITCH * 2), 0,
+           (HEIGHT - ENV_MAX_Y - 1) * PITCH * 2);
   }
   log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s, envmap %s\n",
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), depth 040ff000" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;

@@ -230,8 +230,22 @@ static void test_psp_res_pass(void) {
   CHECK(f24ToFloat(out) == 2048.0f, "center unchanged with the game's offset in place");
 }
 
+/* dev12: corners limited to row 540; a re-sent clamped word is left alone. */
+static void test_max_y(void) {
+  unsigned int out, r;
+  reset();
+  r = scaleScreenWordMax(table, 1, 0x08b00000, word(GE_CMD_SCISSOR2, (271 << 10) | 479), 540, &out);
+  CHECK(r == SCREEN_SCALED && out == word(GE_CMD_SCISSOR2, (540u << 10) | 959), "full scissor clamped to 540");
+  r = scaleScreenWordMax(table, 1, 0x08b00000, out, 540, &out);
+  CHECK(r == SCREEN_RESENT && out == word(GE_CMD_SCISSOR2, (540u << 10) | 959), "re-sent clamped scissor kept");
+  r = scaleScreenWordMax(table, 1, 0x08b00004, word(GE_CMD_SCISSOR2, (149 << 10) | 299), 540, &out);
+  CHECK(out == word(GE_CMD_SCISSOR2, (299u << 10) | 599), "small scissor unaffected");
+  CHECK(scaleCorner((271 << 10) | 479, 1) == ((543u << 10) | 959), "default limit unchanged");
+}
+
 int main(void) {
   test_f24();
+  test_max_y();
   test_psp_res_pass();
   test_viewport();
   test_corners();
