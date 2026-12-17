@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev17"
+#define GEPATCH_DEV_VERSION "dev18"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -264,6 +264,11 @@ static struct {
   u32 walk_us;    // ...time in the walker, cache flush excluded
   u32 flush_us;   // ...time in its cache flush after each walk
   u32 walk_max;   // ...largest walker + flush time between two flips
+  u32 copy_skips; // dev18 (B1, Down): EnQueue copies skipped, nothing drawn since the last copy
+  u32 vbl_us;     // dev18 (S2): time in sceDisplayWaitVblank*
+  u32 vbl_calls;
+  u32 sync_us;    // ...time in sceGeDrawSync/sceGeListSync
+  u32 sync_calls;
 } stats;
 static u32 walk_frame_us; // walker + flush time since the last flip
 
@@ -1243,6 +1248,8 @@ static GeState state;
 // second without a converted frame, native rendering resumes.
 
 static volatile int native_frame_ready = 0;
+// dev18 (B1, Down): a draw was walked since the last frame copy.
+static volatile int drawn_since_copy = 0;
 static volatile int video_active = 0;
 static volatile unsigned int video_last_frame = 0;
 
@@ -2268,6 +2275,7 @@ void patchGeList(u32 *list, u32 *stall) {
       case GE_CMD_SPLINE:
       {
         state.has_draws = 1;
+        drawn_since_copy = 1;
         stats.prims++;
 
         if (state.ignore_framebuf || (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
@@ -2318,6 +2326,7 @@ void patchGeList(u32 *list, u32 *stall) {
       case GE_CMD_PRIM:
       {
         state.has_draws = 1;
+        drawn_since_copy = 1;
         if (ord_state == 2)
           ord_draws++;
         if (cap_state == 1)
@@ -2791,6 +2800,7 @@ void copyFrameBuffer() {
     return;
 
   stats.copies++;
+  drawn_since_copy = 0;
   *(u32 *)DRAW_NATIVE = 1;
 
   // memcpy((void *)DISPLAY_BUFFER, (void *)VRAM_DRAW_BUFFER_OFFSET, 960*544*2);
@@ -2826,8 +2836,14 @@ int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
 int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
   stats.lists++;
   patch_clock++;
-  if (state.has_draws && !dry_walk)
-    copyFrameBuffer();
+  if (state.has_draws && !dry_walk) {
+    // dev18 (B1, Down): when the flip copy already took the last frame and
+    // nothing was walked since, this copy would copy the same picture.
+    if (env_ram && !drawn_since_copy)
+      stats.copy_skips++;
+    else
+      copyFrameBuffer();
+  }
   if (restore_pending && !dry_walk && !videoPlaybackActive())
     restoreGeState();
   resetGeState();
@@ -2875,9 +2891,9 @@ static __attribute__((noinline)) void logGameInfo(void) {
 
 // dev16 counters, Down boots only (the stats line is near log_msg's 200).
 static __attribute__((noinline)) void reportDev16(void) {
-  log("dev16 t=%u 2d guard: doubled=%u left=%u evict=%u; clut drops=%u\n", (unsigned int)diagNow(),
+  log("dev16 t=%u 2d guard: doubled=%u left=%u evict=%u; clut drops=%u; copy skips=%u\n", (unsigned int)diagNow(),
       (unsigned int)stats.v2d_dbl, (unsigned int)stats.v2d_skip, (unsigned int)stats.v2d_evict,
-      (unsigned int)stats.nop_clut);
+      (unsigned int)stats.nop_clut, (unsigned int)stats.copy_skips);
 }
 
 // dev17 (S1): the walker's own time on every boot that walks lists; per
@@ -2887,6 +2903,17 @@ static __attribute__((noinline)) void reportWalk(void) {
   log("walk t=%u walks=%u walker=%uus flush=%uus; per flip %u+%u us, max %u us\n", (unsigned int)diagNow(),
       (unsigned int)stats.walks, (unsigned int)stats.walk_us, (unsigned int)stats.flush_us,
       (unsigned int)(stats.walk_us / f), (unsigned int)(stats.flush_us / f), (unsigned int)stats.walk_max);
+}
+
+// dev18 (S2): per flip, how long the game waits for vblank and for the GE.
+// Under vsync a frame that takes 17 or 33 ms both show as 30 fps; the wait
+// says which (every boot, Left included).
+static __attribute__((noinline)) void reportWait(void) {
+  u32 f = stats.flips ? stats.flips : 1;
+  log("wait t=%u vblank=%uus/%u gesync=%uus/%u; per flip %u+%u us\n", (unsigned int)diagNow(),
+      (unsigned int)stats.vbl_us, (unsigned int)stats.vbl_calls,
+      (unsigned int)stats.sync_us, (unsigned int)stats.sync_calls,
+      (unsigned int)(stats.vbl_us / f), (unsigned int)(stats.sync_us / f));
 }
 
 static void walkFlip(void) {
@@ -2924,6 +2951,8 @@ static __attribute__((noinline)) void reportStats(void) {
     reportDev16();
   if (stats.walks)
     reportWalk();
+  if (stats.vbl_calls || stats.sync_calls)
+    reportWait();
 
   memset(&stats, 0, sizeof(stats));
   last_report = now;
@@ -3059,6 +3088,50 @@ static void patchSyscall(const char *name, void *original, void *replacement) {
     log("hook MISSING %s (not patched)\n", name);
 }
 
+// dev18 (S2): wait timers (reportWait). Leaf hooks: two clock reads around
+// the original call, no locals worth a frame.
+static int (*_sceDisplayWaitVblankStart)(void);
+static int (*_sceDisplayWaitVblankStartCB)(void);
+static int (*_sceDisplayWaitVblank)(void);
+static int (*_sceDisplayWaitVblankCB)(void);
+static int (*_sceGeDrawSync)(int);
+static int (*_sceGeListSync)(int, int);
+
+#define VBL_TIMED(call)                                  \
+  u32 t0 = sceKernelGetSystemTimeLow();                  \
+  int r = call;                                          \
+  stats.vbl_us += sceKernelGetSystemTimeLow() - t0;      \
+  stats.vbl_calls++;                                     \
+  return r;
+#define SYNC_TIMED(call)                                 \
+  u32 t0 = sceKernelGetSystemTimeLow();                  \
+  int r = call;                                          \
+  stats.sync_us += sceKernelGetSystemTimeLow() - t0;     \
+  stats.sync_calls++;                                    \
+  return r;
+
+int sceDisplayWaitVblankStartTimed(void) { VBL_TIMED(_sceDisplayWaitVblankStart()) }
+int sceDisplayWaitVblankStartCBTimed(void) { VBL_TIMED(_sceDisplayWaitVblankStartCB()) }
+int sceDisplayWaitVblankTimed(void) { VBL_TIMED(_sceDisplayWaitVblank()) }
+int sceDisplayWaitVblankCBTimed(void) { VBL_TIMED(_sceDisplayWaitVblankCB()) }
+int sceGeDrawSyncTimed(int mode) { SYNC_TIMED(_sceGeDrawSync(mode)) }
+int sceGeListSyncTimed(int qid, int type) { SYNC_TIMED(_sceGeListSync(qid, type)) }
+
+static void installWaitHooks(void) {
+  _sceDisplayWaitVblankStart = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x984C27E7);
+  _sceDisplayWaitVblankStartCB = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x46F186C3);
+  _sceDisplayWaitVblank = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x36CDFADE);
+  _sceDisplayWaitVblankCB = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x8EB9EC49);
+  _sceGeDrawSync = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xB287BD61);
+  _sceGeListSync = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x03444EB4);
+  patchSyscall("sceDisplayWaitVblankStart", (void *)_sceDisplayWaitVblankStart, sceDisplayWaitVblankStartTimed);
+  patchSyscall("sceDisplayWaitVblankStartCB", (void *)_sceDisplayWaitVblankStartCB, sceDisplayWaitVblankStartCBTimed);
+  patchSyscall("sceDisplayWaitVblank", (void *)_sceDisplayWaitVblank, sceDisplayWaitVblankTimed);
+  patchSyscall("sceDisplayWaitVblankCB", (void *)_sceDisplayWaitVblankCB, sceDisplayWaitVblankCBTimed);
+  patchSyscall("sceGeDrawSync", (void *)_sceGeDrawSync, sceGeDrawSyncTimed);
+  patchSyscall("sceGeListSync", (void *)_sceGeListSync, sceGeListSyncTimed);
+}
+
 // dev16: D-pad Left = reference boot for the frame rate (STATUS Open
 // threads): no GE hooks, so the game runs at PSP res with nothing walked
 // or copied; only flips are counted, in the usual stats line. dev13's env
@@ -3089,11 +3162,11 @@ int module_start(SceSize args, void *argp) {
     _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
     log("GePatchDev %s: Left held, reference boot (nothing patched, PSP res), flips counted%s\n",
         GEPATCH_DEV_VERSION, _sceDisplaySetFrameBuf ? "" : " (hook MISSING)");
-    if (_sceDisplaySetFrameBuf) {
+    if (_sceDisplaySetFrameBuf)
       patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufCounted);
-      sceKernelDcacheWritebackInvalidateAll();
-      sceKernelIcacheClearAll();
-    }
+    installWaitHooks();
+    sceKernelDcacheWritebackInvalidateAll();
+    sceKernelIcacheClearAll();
     return 0;
   }
   // dev17: D-pad Right = dry walk (see dry_walk): list hooks and the flip
@@ -3112,6 +3185,7 @@ int module_start(SceSize args, void *argp) {
     patchSyscall("sceGeListEnQueue", (void *)_sceGeListEnQueue, sceGeListEnQueuePatched);
     patchSyscall("sceGeListEnQueueHead", (void *)_sceGeListEnQueueHead, sceGeListEnQueueHeadPatched);
     patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufCounted);
+    installWaitHooks();
     if (!_sceGeGetList)
       log("hook MISSING sceGeGetList (stall updates not walked)\n");
     sceKernelDcacheWritebackInvalidateAll();
@@ -3145,7 +3219,7 @@ int module_start(SceSize args, void *argp) {
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, y pivot 3048" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, y pivot 3048, 1 copy per frame" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
@@ -3168,6 +3242,7 @@ int module_start(SceSize args, void *argp) {
 
   _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
   patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufPatched);
+  installWaitHooks();
 
   if (video_fallback) {
     previous_module_handler = sctrlHENSetStartModuleHandler(onModuleStart);
