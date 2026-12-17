@@ -265,4 +265,105 @@ static inline int pspResScreenWord(PatchEntry *table, unsigned int clock, unsign
   return patchStore(table, addr, *out, word, clock) ? SCREEN_EVICTED : SCREEN_SCALED;
 }
 
+/* ---- 2D vertices doubled once (dev16) ----
+ *
+ * Through-mode (2D) vertices are doubled in place. When the game draws the
+ * same vertex data again (outline/shadow passes of one sprite, or a static
+ * buffer every frame), each draw doubled it again: Ridge Racers' boxed
+ * POSITION panel and off-screen HUD (STATUS Next 3, dev15c capture).
+ * Upstream's guard keeps a marker in a padding byte, so layouts without
+ * padding have none.
+ *
+ * After doubling a draw's vertices, the plugin stores a checksum of their
+ * positions under the address of the first one. Before doubling, if the
+ * entry for that address holds the checksum of what is there now, the data
+ * is what we wrote: left alone. A game that writes fresh vertices there
+ * changes the checksum, unless every position equals our last output.
+ *
+ * Known gaps: a game that rewrites only some vertices of a buffer gets the
+ * others doubled again (as before dev16); an entry evicted while its
+ * static buffer is still drawn costs that buffer one extra doubling. Own
+ * table, not the patch table: Ridge Racers draws up to 187 2D draws per
+ * frame and the patch table already evicts screen words (34 per frame
+ * there, 73 in Killzone; dev15c log), where an eviction scales a viewport
+ * twice.
+ */
+typedef struct {
+  unsigned int addr; /* first vertex's position; 0 = empty slot */
+  unsigned int sum;
+  unsigned int stamp;
+} VertEntry;
+
+#define VERT_TABLE_BITS 10
+#define VERT_TABLE_SIZE (1u << VERT_TABLE_BITS)
+#define VERT_TABLE_MASK (VERT_TABLE_SIZE - 1)
+#define VERT_TABLE_PROBES 8
+
+/* FNV-1a over the x and y of `count` vertices, `stride` bytes apart.
+ * pos_size: 2 (s16) or 4 (float) bytes per coordinate. */
+static inline unsigned int vertSum(const void *first_pos, unsigned int count, unsigned int stride,
+                                   int pos_size) {
+  const unsigned char *p = (const unsigned char *)first_pos;
+  unsigned int h = 2166136261u ^ count;
+  unsigned int i;
+  for (i = 0; i < count; i++, p += stride) {
+    unsigned int x, y;
+    if (pos_size == 2) {
+      x = ((const unsigned short *)p)[0];
+      y = ((const unsigned short *)p)[1];
+    } else {
+      x = ((const unsigned int *)p)[0];
+      y = ((const unsigned int *)p)[1];
+    }
+    h = (h ^ x) * 16777619u;
+    h = (h ^ y) * 16777619u;
+  }
+  return h;
+}
+
+/* 1 when `addr` holds the data we doubled last time (entry refreshed). */
+static inline int vertSeen(VertEntry *table, unsigned int addr, unsigned int sum, unsigned int clock) {
+  unsigned int h = (addr >> 2) & VERT_TABLE_MASK;
+  unsigned int i;
+  for (i = 0; i < VERT_TABLE_PROBES; i++) {
+    VertEntry *e = &table[(h + i) & VERT_TABLE_MASK];
+    if (e->addr == addr) {
+      if (e->sum != sum)
+        return 0;
+      e->stamp = clock;
+      return 1;
+    }
+    if (e->addr == 0)
+      return 0;
+  }
+  return 0;
+}
+
+/* Same eviction as patchStore (least recently used of the probe run).
+ * Returns 1 when a live entry had to be evicted. */
+static inline int vertStore(VertEntry *table, unsigned int addr, unsigned int sum, unsigned int clock) {
+  unsigned int h = (addr >> 2) & VERT_TABLE_MASK;
+  unsigned int i, age, oldest_age = 0;
+  VertEntry *e, *victim = &table[h];
+  int evicted = 0;
+  for (i = 0; i < VERT_TABLE_PROBES; i++) {
+    e = &table[(h + i) & VERT_TABLE_MASK];
+    if (e->addr == addr || e->addr == 0)
+      break;
+    age = clock - e->stamp;
+    if (age >= oldest_age) {
+      oldest_age = age;
+      victim = e;
+    }
+  }
+  if (i == VERT_TABLE_PROBES) {
+    e = victim;
+    evicted = 1;
+  }
+  e->addr = addr;
+  e->sum = sum;
+  e->stamp = clock;
+  return evicted;
+}
+
 #endif

@@ -243,7 +243,71 @@ static void test_max_y(void) {
   CHECK(scaleCorner((271 << 10) | 479, 1) == ((543u << 10) | 959), "default limit unchanged");
 }
 
+/* dev16: a sprite drawn three times from one buffer is doubled once;
+ * fresh data at the same address is doubled again. */
+static VertEntry vtable[VERT_TABLE_SIZE];
+
+static void double_s16(short *v, unsigned int n, unsigned int stride_shorts) {
+  unsigned int i;
+  for (i = 0; i < n; i++) {
+    v[i * stride_shorts] *= 2;
+    v[i * stride_shorts + 1] *= 2;
+  }
+}
+
+/* What the plugin does per 2D draw: returns 1 when it doubled. */
+static int draw_s16(short *pos, unsigned int n, unsigned int stride_shorts, unsigned int clock) {
+  unsigned int addr = (unsigned int)(size_t)pos & 0xfffffffc;
+  if (vertSeen(vtable, addr, vertSum(pos, n, stride_shorts * 2, 2), clock))
+    return 0;
+  double_s16(pos, n, stride_shorts);
+  vertStore(vtable, addr, vertSum(pos, n, stride_shorts * 2, 2), clock);
+  return 1;
+}
+
+static void test_vertex_guard(void) {
+  /* u, v, x, y, z (s16), like Ridge Racers' HUD sprites: no padding. */
+  short buf[2 * 5] = { 0, 0, 8, 4, 0, 128, 20, 136, 24, 0 };
+  short *pos = &buf[2];
+  float fbuf[2 * 3] = { 10.0f, 20.0f, 0.0f, 30.0f, 40.0f, 0.0f };
+  unsigned int i;
+
+  memset(vtable, 0, sizeof(vtable));
+  CHECK(draw_s16(pos, 2, 5, 1) == 1, "first draw doubles");
+  CHECK(pos[0] == 16 && pos[1] == 8 && pos[5] == 272 && pos[6] == 48, "doubled once");
+  CHECK(draw_s16(pos, 2, 5, 1) == 0 && draw_s16(pos, 2, 5, 1) == 0, "same data again: left alone");
+  CHECK(pos[0] == 16 && pos[5] == 272, "still doubled once");
+  CHECK(draw_s16(pos, 2, 5, 2) == 0, "next frame, static buffer: left alone");
+
+  /* The game writes the same sprite again (fresh data): doubled again. */
+  pos[0] = 8; pos[1] = 4; pos[5] = 136; pos[6] = 24;
+  CHECK(draw_s16(pos, 2, 5, 3) == 1 && pos[0] == 16 && pos[5] == 272, "fresh data doubled");
+  /* Fresh data equal to our output at the first vertex only: still doubled. */
+  pos[0] = 16; pos[1] = 8; pos[5] = 100; pos[6] = 50;
+  CHECK(draw_s16(pos, 2, 5, 4) == 1 && pos[0] == 32 && pos[5] == 200, "first vertex match not enough");
+  /* A different vertex count at the same address is new data. */
+  CHECK(vertSum(pos, 1, 10, 2) != vertSum(pos, 2, 10, 2), "count is part of the sum");
+
+  /* Float positions. */
+  {
+    unsigned int a = (unsigned int)(size_t)fbuf & 0xfffffffc, s = vertSum(fbuf, 2, 12, 4);
+    vertStore(vtable, a, s, 5);
+    CHECK(vertSeen(vtable, a, s, 5) == 1, "float sum seen");
+    fbuf[3] = 60.0f;
+    CHECK(vertSeen(vtable, a, vertSum(fbuf, 2, 12, 4), 5) == 0, "float change seen");
+  }
+
+  /* Eviction: 8 live entries in one probe run, the oldest goes. */
+  memset(vtable, 0, sizeof(vtable));
+  for (i = 0; i < VERT_TABLE_PROBES; i++)
+    CHECK(vertStore(vtable, 0x09000000 + i * VERT_TABLE_SIZE * 4, 100 + i, 10 + i) == 0, "no eviction yet");
+  CHECK(vertStore(vtable, 0x09000000 + VERT_TABLE_PROBES * VERT_TABLE_SIZE * 4, 999, 30) == 1, "evicts");
+  CHECK(vertSeen(vtable, 0x09000000, 100, 31) == 0, "oldest evicted");
+  CHECK(vertSeen(vtable, 0x09000000 + VERT_TABLE_SIZE * 4, 101, 31) == 1, "others kept");
+}
+
 int main(void) {
+  test_vertex_guard();
   test_f24();
   test_max_y();
   test_psp_res_pass();

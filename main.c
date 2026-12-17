@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev15c"
+#define GEPATCH_DEV_VERSION "dev16"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -238,6 +238,10 @@ static struct {
   u32 copies;     // native frame copies queued
   u32 flips;      // sceDisplaySetFrameBuf calls
   u32 overflow;   // CALL stack overflows (sub-list skipped)
+  u32 nop_clut;   // dev16 (Down): draws dropped, palette from an IGNORED target
+  u32 v2d_dbl;    // dev16 (Down): 2D draws doubled with the guard on
+  u32 v2d_skip;   // ...left alone: positions we doubled already
+  u32 v2d_evict;  // ...guard-table evictions (a static buffer may get doubled again)
 } stats;
 
 // ---- dev8: render-target diagnostics (log only, no behaviour change) ----
@@ -1197,6 +1201,7 @@ typedef struct {
   u32 ignore_framebuf;
   u32 ignore_texture;
   u32 ignore_inherited; // dev15: ignore_texture set by inhCheck
+  u32 ignore_clut;      // dev16: last LOADCLUT read an IGNORED target (Down only)
 
   u32 has_draws;
 
@@ -1253,6 +1258,21 @@ static void videoFrameConverted(void *address, int width) {
 // systemctrl allocate from the top.
 static PatchEntry patch_table[PATCH_TABLE_SIZE];
 static unsigned int patch_clock = 0; // +1 per enqueued list
+
+// dev16 (D-pad Down only): 2D vertices doubled once (scale.h, vertSum).
+// 1024 * 12 bytes = 12 KB, module memory like patch_table. noinline keeps
+// the walker's kernel-stack frame as it was (AGENTS.md Decisions).
+static VertEntry vert_table[VERT_TABLE_SIZE];
+
+static __attribute__((noinline)) int vertGuardSeen(u32 addr, u32 n, u32 stride, int pos_size) {
+  return vertSeen(vert_table, addr, vertSum((const void *)addr, n, stride, pos_size), patch_clock);
+}
+
+static __attribute__((noinline)) void vertGuardStore(u32 addr, u32 n, u32 stride, int pos_size) {
+  stats.v2d_dbl++;
+  if (vertStore(vert_table, addr, vertSum((const void *)addr, n, stride, pos_size), patch_clock))
+    stats.v2d_evict++;
+}
 
 // GePatch v0.2's handling (upstream main.c:703-734): every pass full screen.
 static void upstreamScreenCommand(u32 *list, u32 cmd, u32 data) {
@@ -1739,26 +1759,34 @@ static __attribute__((noinline)) void ordFlush(void) {
 // a colour/alpha mask or a logic op, at most CAP_SPECIAL_MAX (the rest are
 // counted as skipped). 2D draws carry their vertex box before and
 // after this walk's scaling (in place, so "after" is what the GE draws).
-// Written at the next flip to CAP_PREFIX<game id>.txt, with the texture the
-// glow composite samples (GLOW_BYTES from its start) as GLOW_FILE. Log
-// only; nothing here feeds the drop rules. Replaces dev14's env map dumps.
+// Written at the next flip to CAP_PREFIX<game id>.txt. Log only; nothing
+// here feeds the drop rules. dev16: records carry the last loaded palette
+// (CLUT) address of palette textures and mark 2D draws the re-doubling
+// guard left alone; dev15's glow texture tracker is gone (it picked the
+// luminance target, not the composite's texture).
 #define CAP_PREFIX "ms0:/ge_patch_frame_"
-#define GLOW_FILE "ms0:/ge_patch_glow.bin"
-#define GLOW_FILE_DOWN "ms0:/ge_patch_glow_down.bin"
-#define GLOW_BYTES 0x40000 // 256x256 8888, the composite's TEXSIZE
 #define CAP_DELAY 35
-#define CAP_WORDS 11
-#define CAP_MAX 400 // 17.6 KB (dev15: 740)
+#define CAP_WORDS 12
+#define CAP_MAX 360 // 16.9 KB (dev15b: 400 x 11 words; dev15c captures used ~200)
 #define CAP_SPECIAL_MAX 64
-enum { CK_KEPT, CK_DROP_FB, CK_DROP_TEX, CK_DROP_INH, CK_TARGET, CK_CLEAR };
+#define CAP_GUARD (1u << 25) // in r[6]: dev16 guard skipped the doubling
+enum { CK_KEPT, CK_DROP_FB, CK_DROP_TEX, CK_DROP_INH, CK_TARGET, CK_CLEAR, CK_DROP_CLUT };
 static u32 cap_buf[CAP_MAX][CAP_WORDS];
 static u32 cap_state, cap_n, cap_lost, cap_draws, cap_c2, cap_seen, cap_arm_t;
 static u32 cap_post, cap_special, cap_skipped; // dev15b filter, see above
 static int cap_open = -1; // record whose box is read again after scaling
 static u32 cap_vaddr, cap_vtype, cap_lower, cap_upper;
-// Texture of the first draw (to a kept target) that samples the start of
-// an IGNORED target of the same list: Ridge Racers' glow composite.
-static u32 glow_tex, glow_last;
+static u32 clut_loaded; // address of the last LOADCLUT (dev16)
+
+// dev16 (D-pad Down only, set at LOADCLUT): the texture is palette-indexed
+// (CLUT4/8/16/32) and its palette was loaded from an IGNORED target of this
+// list, which nothing draws at native res: stale memory. Ridge Racers'
+// orange band (STATUS Next 3): a 256x1 8888 strip (0x400 bytes = a 256-entry
+// palette) drawn into 15b500, then CLUT8 texture 15b900 drawn 8 times.
+static int clutDrop(void) {
+  u32 fmt = ge_shadow[GE_CMD_TEXFORMAT] & 0xf;
+  return state.ignore_clut && (ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1) && fmt >= 4 && fmt <= 7;
+}
 
 // Dropped draws are never read by the walker: only touch RAM/VRAM.
 static int capAddrOk(u32 a) {
@@ -1836,6 +1864,8 @@ static void capDraw(u32 data) {
     kind = CK_DROP_FB;
   else if (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])
     kind = state.ignore_inherited ? CK_DROP_INH : CK_DROP_TEX;
+  else if (clutDrop())
+    kind = CK_DROP_CLUT;
   else
     kind = CK_KEPT;
   if (!through && !cap_post && kind == CK_KEPT) {
@@ -1870,6 +1900,8 @@ static void capDraw(u32 data) {
          (((ge_shadow[GE_CMD_STENCILOP] >> 16) & 7) << 26);
   r[5] = (ge_shadow[GE_CMD_BLENDFIXEDA] & 0xffffff) | ((ge_shadow[GE_CMD_MASKALPHA] & 0xff) << 24);
   r[6] = (ge_shadow[GE_CMD_BLENDFIXEDB] & 0xffffff) | ((ge_shadow[GE_CMD_MASKRGB] & 0xffffff) ? 1u << 24 : 0);
+  if (tme && (ge_shadow[GE_CMD_TEXFORMAT] & 0xf) >= 4 && (ge_shadow[GE_CMD_TEXFORMAT] & 0xf) <= 7)
+    r[11] = clut_loaded | 1; // bit 0 = palette texture (CLUT addresses are 16-byte aligned)
   if (through) {
     u16 lo = 0, up = data & 0xffff;
     if ((state.vertex_type & GE_VTYPE_IDX_MASK) != GE_VTYPE_IDX_NONE) {
@@ -1894,7 +1926,7 @@ static void capDraw(u32 data) {
 // switch, start an IGNORED target of this list? Then nothing at native res
 // ever drew it (the glow composite samples the blur passes' texture without
 // re-sending it, so the texture-word check never runs). Drops only with
-// D-pad Down; finds glow_tex in every boot.
+// D-pad Down.
 static void inhCheck(void) {
   u32 tex = ((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_TEXADDR0] & 0xffffff);
   int f;
@@ -1904,8 +1936,6 @@ static void inhCheck(void) {
   f = findFramebuf(tex);
   if (f < 0 || fbreg[f].addr != tex || !fbreg[f].ignored)
     return;
-  if (!glow_tex && tex >= FAKE_VRAM && tex + GLOW_BYTES <= FAKE_VRAM + 0x400000)
-    glow_tex = tex;
   if (!env_ram)
     return;
   state.ignore_texture = 1;
@@ -1915,15 +1945,8 @@ static void inhCheck(void) {
         (unsigned int)tex);
 }
 
-static u32 glowSum(void) {
-  u32 i, sum = 0;
-  for (i = 0; i < GLOW_BYTES; i += 64)
-    sum = sum * 31 + *(volatile u32 *)((glow_tex | 0x40000000) + i);
-  return sum;
-}
-
 static __attribute__((noinline)) void capWrite(void) {
-  static const char *const kn[4] = { "kept", "dfb ", "dtex", "dinh" };
+  static const char *const kn[8] = { "kept", "dfb ", "dtex", "dinh", "?", "?", "dclt", "?" };
   char path[64];
   u32 i, len = 0;
   SceUID fd;
@@ -1937,19 +1960,20 @@ static __attribute__((noinline)) void capWrite(void) {
   if (fd >= 0) {
     len = snprintf(dump_buf, sizeof(dump_buf),
                    "GePatchDev %s frame capture, game %s, t=%u, %s boot: %u draws in the frame, %u records, "
-                   "%u lost, %u scene 3D draws skipped (%u special kept); glow tex %08x\n"
+                   "%u lost, %u scene 3D draws skipped (%u special kept)\n"
                    "Records: target switches (T), clears (C flags: 1 colour 2 alpha/stencil 4 depth), every 2D "
                    "draw, every draw after the first C2 except main-scene 3D draws (kept, before the first switch "
                    "to an IGNORED target after C2) without stencil, dst-alpha blend, masks or logic op.\n"
                    "<draw#> <kept|dfb drop: ignored target|dtex drop: target texture|dinh drop: inherited target "
-                   "texture> 2d/3d p<prim> n<verts> tex=<addr>/<bufw> f<fmt> <w>x<h> tf=<func>[a=rgba][x2] "
+                   "texture|dclt drop: palette from an ignored target> 2d/3d p<prim> n<verts> tex=<addr>/<bufw> f<fmt> <w>x<h> tf=<func>[a=rgba][x2] "
                    "ab=<on> bm=<eq dst src> fa/fb=<fix> at=<on>:<func>/<ref> zt=<on>:<func> zw=<writes> "
                    "st=<on>:<func>/<ref> op=<fail zfail zpass> am=<alpha mask> rgbm=<rgb mask set> lo=<logic op> "
-                   "[env] box=<x0,y0-x1,y1 before scaling> -> <after>\n",
+                   "[env] box=<x0,y0-x1,y1 before scaling> -> <after> [guard: left alone, doubled already] "
+                   "[clut=<last palette loaded; palette textures only>]\n",
                    GEPATCH_DEV_VERSION, game_id[0] ? game_id : "?", (unsigned int)diagNow(),
-                   env_ram ? "Down (composite drop)" : "default", (unsigned int)cap_draws, (unsigned int)cap_n,
-                   (unsigned int)cap_lost, (unsigned int)cap_skipped, (unsigned int)cap_special,
-                   (unsigned int)glow_tex);
+                   env_ram ? "Down (composite drop, 2d guard, clut drop)" : "default", (unsigned int)cap_draws,
+                   (unsigned int)cap_n, (unsigned int)cap_lost, (unsigned int)cap_skipped,
+                   (unsigned int)cap_special);
     for (i = 0; i < cap_n; i++) {
       u32 *r = cap_buf[i], k = r[0] & 7;
       if (len > sizeof(dump_buf) - 400) {
@@ -1968,7 +1992,7 @@ static __attribute__((noinline)) void capWrite(void) {
         len += snprintf(dump_buf + len, sizeof(dump_buf) - len,
                         "%4u %s %s p%u n%u tex=%08x/%u f%u %ux%u tf=%u%s%s ab=%u bm=%03x fa=%06x fb=%06x "
                         "at=%u:%u/%02x zt=%u:%u zw=%u st=%u:%u/%02x op=%u%u%u am=%02x rgbm=%u lo=%u%s "
-                        "box=%d,%d-%d,%d -> %d,%d-%d,%d\n",
+                        "box=%d,%d-%d,%d -> %d,%d-%d,%d",
                         (unsigned int)(r[0] >> 16), kn[k], (r[0] >> 3) & 1 ? "2d" : "3d",
                         (unsigned int)((r[0] >> 4) & 7), (unsigned int)(r[1] & 0xffff), (unsigned int)r[2],
                         (unsigned int)((r[1] >> 16) & 0x7ff), (unsigned int)((r[1] >> 27) & 0xf),
@@ -1987,22 +2011,21 @@ static __attribute__((noinline)) void capWrite(void) {
                         (short)(r[7] & 0xffff), (short)(r[8] & 0xffff), (short)(r[7] >> 16),
                         (short)(r[8] >> 16), (short)(r[9] & 0xffff), (short)(r[10] & 0xffff),
                         (short)(r[9] >> 16), (short)(r[10] >> 16));
+      if (k != CK_TARGET && k != CK_CLEAR) {
+        if (r[6] & CAP_GUARD)
+          len += snprintf(dump_buf + len, sizeof(dump_buf) - len, " guard");
+        if (r[11])
+          len += snprintf(dump_buf + len, sizeof(dump_buf) - len, " clut=%08x", (unsigned int)(r[11] & ~1u));
+        len += snprintf(dump_buf + len, sizeof(dump_buf) - len, "\n");
+      }
     }
     sceIoWrite(fd, dump_buf, len);
     sceIoClose(fd);
   }
-  if (glow_tex) {
-    SceUID gfd = sceIoOpen(env_ram ? GLOW_FILE_DOWN : GLOW_FILE, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    if (gfd >= 0) {
-      sceIoWrite(gfd, (void *)(glow_tex | 0x40000000), GLOW_BYTES);
-      sceIoClose(gfd);
-    }
-  }
   pspSdkSetK1(k1);
-  log("capture t=%u draws=%u records=%u lost=%u skipped=%u special=%u -> %s%s; glow %08x%s\n",
+  log("capture t=%u draws=%u records=%u lost=%u skipped=%u special=%u -> %s%s\n",
       (unsigned int)diagNow(), (unsigned int)cap_draws, (unsigned int)cap_n, (unsigned int)cap_lost,
-      (unsigned int)cap_skipped, (unsigned int)cap_special, path,
-      fd >= 0 ? "" : " (write failed)", (unsigned int)glow_tex, !glow_tex ? " (none seen)" : env_ram ? " -> " GLOW_FILE_DOWN : " -> " GLOW_FILE);
+      (unsigned int)cap_skipped, (unsigned int)cap_special, path, fd >= 0 ? "" : " (write failed)");
 }
 
 // At every flip: arm, close and write the capture.
@@ -2290,6 +2313,11 @@ void patchGeList(u32 *list, u32 *stall) {
           *list = 0;
           break;
         }
+        if (clutDrop()) {
+          stats.nop_clut++;
+          *list = 0;
+          break;
+        }
         diagDraw(DK_KEPT);
         if (env_ram)
           envDraw();
@@ -2320,6 +2348,20 @@ void patchGeList(u32 *list, u32 *stall) {
 
           int pos = (state.vertex_type & GE_VTYPE_POS_MASK) >> GE_VTYPE_POS_SHIFT;
           int pos_size = possize[pos] / 3;
+
+          // dev16 (Down): positions this plugin doubled already (the same
+          // sprite drawn again, a static buffer) are left alone (scale.h).
+          u32 guard_addr = 0;
+          if (env_ram && (pos_size == 2 || pos_size == 4) && upper > lower) {
+            guard_addr = state.vertex_addr + lower * vertex_size + pos_off;
+            if (vertGuardSeen(guard_addr, upper - lower, vertex_size, pos_size)) {
+              stats.v2d_skip++;
+              if (cap_open >= 0)
+                cap_buf[cap_open][6] |= CAP_GUARD;
+              AdvanceVerts(count, vertex_size);
+              break;
+            }
+          }
 
           // TODO: we may patch the same vertex again and again...
           u8 decoded = 0, encoded = 0;
@@ -2405,6 +2447,8 @@ void patchGeList(u32 *list, u32 *stall) {
           }
 
 exit_loop:
+          if (guard_addr)
+            vertGuardStore(guard_addr, upper - lower, vertex_size, pos_size);
           AdvanceVerts(count, vertex_size);
         }
 
@@ -2416,6 +2460,20 @@ exit_loop:
       // case GE_CMD_DITHERENABLE:
         // *list = (cmd << 24) | 1;
         // break;
+
+      case GE_CMD_LOADCLUT:
+      {
+        // dev16: a palette read from a render target of this list.
+        u32 clut = ((ge_shadow[GE_CMD_CLUTADDRUPPER] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_CLUTADDR] & 0xffffff);
+        int f = (data & 0x3f) ? findFramebuf(clut) : -1;
+        clut_loaded = clut;
+        state.ignore_clut = env_ram && f >= 0 && fbreg[f].ignored && clut != state.framebuf;
+        if (f >= 0 && firstSeen(&seen_fbtex, clut ^ 0x20000000))
+          log("clut %08x loaded from %s target %08x%s\n", (unsigned int)clut,
+              fbreg[f].ignored ? "IGNORED" : "drawn", (unsigned int)fbreg[f].addr,
+              state.ignore_clut ? ": its palette draws are dropped" : "");
+        break;
+      }
 
       case GE_CMD_FRAMEBUFPIXFORMAT:
         // Reads back 565 when the list is re-sent (already rewritten).
@@ -2768,6 +2826,13 @@ static __attribute__((noinline)) void logGameInfo(void) {
       init ? init : "?");
 }
 
+// dev16 counters, Down boots only (the stats line is near log_msg's 200).
+static __attribute__((noinline)) void reportDev16(void) {
+  log("dev16 t=%u 2d guard: doubled=%u left=%u evict=%u; clut drops=%u\n", (unsigned int)diagNow(),
+      (unsigned int)stats.v2d_dbl, (unsigned int)stats.v2d_skip, (unsigned int)stats.v2d_evict,
+      (unsigned int)stats.nop_clut);
+}
+
 // One "stats" line every 5 s for the first minute, then every 60 s.
 static __attribute__((noinline)) void reportStats(void) {
   static u32 last_report = 0;
@@ -2793,12 +2858,8 @@ static __attribute__((noinline)) void reportStats(void) {
       (unsigned int)stats.copies, (unsigned int)stats.flips, (unsigned int)stats.overflow,
       video_active);
   envReport();
-  if (glow_tex) {
-    u32 g = glowSum();
-    log("glow t=%u tex=%08x sum=%08x%s\n", (unsigned int)diagNow(), (unsigned int)glow_tex,
-        (unsigned int)g, glow_last && g != glow_last ? "*" : "");
-    glow_last = g;
-  }
+  if (env_ram)
+    reportDev16();
 
   memset(&stats, 0, sizeof(stats));
   last_report = now;
@@ -2933,31 +2994,21 @@ static void patchSyscall(const char *name, void *original, void *replacement) {
     log("hook MISSING %s (not patched)\n", name);
 }
 
-// dev13 reference boot (D-pad Left): nothing is patched, the game runs at
-// PSP resolution as on an L boot, and this thread writes its own env map
-// (real VRAM 0x041fe000, 64x64 565) to ms0:/ge_patch_envmap_ref.bin every
-// 10 s, to compare with the map experiment A draws.
-static int envRefThread(SceSize args, void *argp) {
-  u32 n = 0;
-  (void)args;
-  (void)argp;
-  for (;;) {
-    u32 i, sum = 0;
-    SceUID fd;
-    sceKernelDelayThread(10 * 1000 * 1000);
-    memcpy(dump_buf, (void *)(ENV_VRAM_ADDR | 0x40000000), ENV_BYTES);
-    for (i = 0; i < ENV_BYTES / 4; i++)
-      sum = sum * 31 + ((u32 *)dump_buf)[i];
-    fd = sceIoOpen("ms0:/ge_patch_envmap_ref.bin", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    if (fd >= 0) {
-      sceIoWrite(fd, dump_buf, ENV_BYTES);
-      sceIoClose(fd);
-    }
-    if (n++ < 60)
-      log("envref t=%u sum=%08x%s\n", (unsigned int)diagNow(), (unsigned int)sum,
-          fd >= 0 ? "" : " (write failed)");
+// dev16: D-pad Left = reference boot for the frame rate (STATUS Open
+// threads): no GE hooks, so the game runs at PSP res with nothing walked
+// or copied; only flips are counted, in the usual stats line. dev13's env
+// map dump (every 10 s) is gone: its job is done (dev14) and its writes
+// could cost frames in this measurement.
+int sceDisplaySetFrameBufCounted(void *topaddr, int bufferwidth, int pixelformat, int sync) {
+  static int game_logged = 0;
+
+  if (!game_logged) {
+    game_logged = 1;
+    logGameInfo();
   }
-  return 0;
+  stats.flips++;
+  reportStats();
+  return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
 }
 
 int module_start(SceSize args, void *argp) {
@@ -2969,11 +3020,14 @@ int module_start(SceSize args, void *argp) {
     return 0;
   }
   if ((pad.Buttons & PSP_CTRL_LEFT) && sceKernelInitApitype() < 0x200) {
-    SceUID th = sceKernelCreateThread("ge_patch_envref", envRefThread, 0x70, 0x1000, 0, NULL);
-    log("GePatchDev %s: Left held, reference boot (nothing patched), env map dump %s\n",
-        GEPATCH_DEV_VERSION, th >= 0 ? "every 10 s" : "FAILED");
-    if (th >= 0)
-      sceKernelStartThread(th, 0, NULL);
+    _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
+    log("GePatchDev %s: Left held, reference boot (nothing patched, PSP res), flips counted%s\n",
+        GEPATCH_DEV_VERSION, _sceDisplaySetFrameBuf ? "" : " (hook MISSING)");
+    if (_sceDisplaySetFrameBuf) {
+      patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufCounted);
+      sceKernelDcacheWritebackInvalidateAll();
+      sceKernelIcacheClearAll();
+    }
     return 0;
   }
 
@@ -3002,7 +3056,7 @@ int module_start(SceSize args, void *argp) {
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540, copy to RAM, composite drop" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540, copy to RAM, composite drop, 2d guard, clut drop" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
