@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev13"
+#define GEPATCH_DEV_VERSION "dev14"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -125,9 +125,11 @@ static int video_switch = 1;
 // is drawn at PSP resolution at the game's own offset 0x1FE000, which
 // overlaps only the depth buffer's last rows (row 541 from x=832 on), and
 // every scaled pass is limited to native rows 0-540 (ENV_MAX_Y), so nothing
-// writes depth there; the bottom 3 rows of the screen stay black. Texture
-// words that sample the env map (game address 0x0A1fe000 in fake VRAM) get
-// high byte 0x04 so the reflection reads it in VRAM. Default boot
+// writes depth there; the bottom 3 rows of the screen stay black. dev13
+// showed depth-like data (native pitch) overwriting the map in VRAM. dev14:
+// the GE copies the map to RAM right after the env pass (envCopySwap) and
+// the reflection samples that copy at 0x0A1fe000, where the game's texture
+// words point (dev11/12's retarget to VRAM is gone). Default boot
 // unchanged. Off in upstream mode and in the XMB.
 static int env_ram = 0;
 #define ENV_FBP 0x1fe000 // target offset as the game sets it (dev8/dev9 dumps)
@@ -137,6 +139,22 @@ static int env_ram = 0;
 #define ENV_VRAM_ADDR (0x04000000 | ENV_FBP) // where the GE draws it
 #define ENV_MAX_Y 540 // last native row scaled passes may touch with experiment A
 #define ENV_PATTERN 0xF81FF81F // magenta in 565: shows up if the env pass never draws
+#define ENV_CYAN 0x07FF07FF    // cyan in 565, in the RAM copies: shows up if no copy runs
+// dev14 sublists (BASE+CALL targets) and the pre-env copy, next to the
+// restore list in p11: the GE is proven to run lists there (copy and
+// restore lists), unlike kernel RAM (AGENTS.md memory map).
+#define ENVCOPY_POOL (RENDER_LIST + 0x800) // ENVCOPY_MAX sublists of 64 bytes
+#define ENVCOPY_WORDS 16
+#define ENVCOPY_MAX 16
+#define ENV_PRE_ADDR (RENDER_LIST + 0xC00) // 8 KB: the map before the env pass
+// Reasons a target switch was not swapped (envCopySwap).
+#define ESK_GAP 0   // FRAMEBUFPTR/WIDTH not adjacent
+#define ESK_SPLIT 1 // pair split over stall updates: the GE may have run its first word
+#define ESK_OFFSET 2 // OFFSETADDR set (CALL adds it)
+#define ESK_DEPTH 3  // already 2 CALLs deep (the GE keeps 2 return addresses)
+#define ESK_FULL 4   // sublist pool full
+#define ESK_STACK 5  // walker stack full
+#define ESK_N 6
 // Native depth buffer (ZBUFPTR is rewritten to it; dev11 moved it, dev12 not).
 static u32 depth_base = VRAM_DEPTH_BUFFER_OFFSET;
 // Last native row of scaled scissor/region corners.
@@ -161,11 +179,15 @@ static u32 ofs_game[2], ofs_cur[2];
 static struct {
   u32 filled;       // magenta written into the VRAM env map once
   u32 draws3d, draws2d; // draws to the env target since the last report
-  u32 sampled;      // kept draws sampling the env map in VRAM (reflection pass)
-  u32 retex;        // texture words moved from 0x0A1fe000 to 0x041fe000
+  u32 sampled;      // kept draws sampling 0x0A1fe000, the RAM copy (reflection pass)
   u32 env_reports;  // reports with env draws (arms the order log at 2)
-  u32 vramtex;      // kept textured draws reading other real VRAM (our 0x04 inherited?)
-  u32 last_sum;
+  u32 vramtex;      // kept textured draws reading real VRAM
+  u32 last_sum, last_ram, last_pre;
+  u32 swaps[2];     // [0] pre, [1] post: pairs swapped for BASE+CALL since the last report
+  u32 runs[2];      // sublist calls walked (new swaps and re-walked static lists)
+  u32 skips[ESK_N]; // switches not swapped, since boot
+  u32 skips_logged; // bitmask (reason * 2 + post): first one of each logged
+  u32 first_logged; // bitmask (post): first swap logged
 } envs;
 static SeenSet seen_envdraw, seen_envscreen;
 
@@ -1136,6 +1158,7 @@ typedef struct {
   u32 *list;
   u32 base;
   u32 offset;
+  u32 hw; // GE CALL depth before this entry (dev14)
 } StackEntry;
 
 typedef struct {
@@ -1148,6 +1171,8 @@ typedef struct {
   u32 framebufwidth;
   u32 *framebufptr_addr;
   u32 *framebufwidth_addr;
+  u32 framebufptr_walk; // walk_id when the word was walked (dev14)
+  u32 framebufwidth_walk;
   u32 framebuf;
 
   u32 base;
@@ -1165,6 +1190,7 @@ typedef struct {
 
   StackEntry stack[64];
   u32 curr_stack;
+  u32 hw_depth; // CALL entries on the stack (SIGNAL calls not counted)
 
 } GeState;
 
@@ -1420,10 +1446,141 @@ static void envFill(void) {
   if (envs.filled)
     return;
   envs.filled = 1;
-  for (i = 0; i < ENV_BYTES; i += 4)
+  for (i = 0; i < ENV_BYTES; i += 4) {
     *(volatile u32 *)((ENV_VRAM_ADDR | 0x40000000) + i) = ENV_PATTERN;
-  log("envmap t=%u: first env target; VRAM 041fe000 (8 KB) set to magenta, rows 0-%u\n",
-      (unsigned int)diagNow(), (unsigned int)max_row);
+    *(volatile u32 *)((ENV_RAM_ADDR | 0x40000000) + i) = ENV_CYAN;
+    *(volatile u32 *)((ENV_PRE_ADDR | 0x40000000) + i) = ENV_CYAN;
+  }
+  log("envmap t=%u: first env target; VRAM 041fe000 magenta, RAM copies %08x/%08x cyan, rows 0-%u\n",
+      (unsigned int)diagNow(), (unsigned int)ENV_RAM_ADDR, (unsigned int)ENV_PRE_ADDR,
+      (unsigned int)max_row);
+}
+
+// ---- dev14: GE copy of the env map to RAM ----
+// dev13: the map the env pass draws in VRAM gets overwritten by depth-like
+// data. At the switch away from the env target (post) the walker swaps
+// that FRAMEBUFPTR/WIDTH pair for BASE + CALL to a sublist of ours: block
+// transfer VRAM 0x041fe000 -> RAM 0x0A1fe000 (where the game's texture
+// words point), TEXSYNC, TEXFLUSH, the pair as rewritten, the game's BASE
+// (CALL does not save it), RET. At the switch to the env target (pre) the
+// same copies the map as it is before the env pass to ENV_PRE_ADDR (for
+// diagnostics). Static lists keep the swap: a re-walk follows the CALL and
+// handles the pair inside the sublist. Sublists are never evicted.
+static u32 walk_id;         // +1 per patchGeList call
+static u32 envcopy_count;   // sublists in the pool
+
+static int inEnvCopyPool(u32 addr) {
+  addr &= 0x0fffffff;
+  return addr >= ENVCOPY_POOL && addr < ENVCOPY_POOL + ENVCOPY_MAX * ENVCOPY_WORDS * 4;
+}
+
+// Sublist word 2 is TRANSFERDST: post copies to the game's address.
+static int envCopyIsPost(u32 *sub) {
+  return (sub[2] & 0xffffff) == (ENV_RAM_ADDR & 0xffffff);
+}
+
+static void envSkip(int post, int reason, u32 *fbp_addr, u32 *fbw_addr) {
+  static const char *const why[ESK_N] = {
+    "pair not adjacent", "pair split over stall updates", "OFFSETADDR set",
+    "already 2 CALLs deep", "sublist pool full", "walker stack full",
+  };
+  u32 bit = 1U << (reason * 2 + post);
+
+  envs.skips[reason]++;
+  if (envs.skips_logged & bit)
+    return;
+  envs.skips_logged |= bit;
+  log("envcopy t=%u %s NOT swapped: %s (fbp at %08x, fbw at %08x, offset %x, depth %u)\n",
+      (unsigned int)diagNow(), post ? "post" : "pre", why[reason], (unsigned int)fbp_addr,
+      (unsigned int)fbw_addr, (unsigned int)state.offset, (unsigned int)state.hw_depth);
+}
+
+// Called at the second word of a pair that switches to (post=0) or away
+// from (post=1) the env target, after both words were rewritten. Returns
+// the sublist the walker must continue in (its CALL already pushed), or
+// NULL if the pair stays as it is.
+static u32 *envCopySwap(int post, u32 *current, u32 *fbp_addr, u32 *fbw_addr, u32 fbp_walk,
+                        u32 fbw_walk) {
+  u32 *lo = fbp_addr < fbw_addr ? fbp_addr : fbw_addr;
+  u32 *hi = fbp_addr < fbw_addr ? fbw_addr : fbp_addr;
+  u32 dst = post ? ENV_RAM_ADDR : ENV_PRE_ADDR;
+  u32 sub[ENVCOPY_WORDS], *entry = NULL, i, n = 0;
+  StackEntry e;
+
+  if (inEnvCopyPool((u32)lo))
+    return NULL; // the pair inside one of our sublists: a re-walk
+  if (hi != lo + 1 || current != hi) {
+    envSkip(post, ESK_GAP, fbp_addr, fbw_addr);
+    return NULL;
+  }
+  if (fbp_walk != walk_id || fbw_walk != walk_id) {
+    envSkip(post, ESK_SPLIT, fbp_addr, fbw_addr);
+    return NULL;
+  }
+  if (state.offset) {
+    envSkip(post, ESK_OFFSET, fbp_addr, fbw_addr);
+    return NULL;
+  }
+  if (state.hw_depth > 1) {
+    envSkip(post, ESK_DEPTH, fbp_addr, fbw_addr);
+    return NULL;
+  }
+
+  sub[n++] = (GE_CMD_TRANSFERSRC << 24) | (ENV_VRAM_ADDR & 0xffffff);
+  sub[n++] = (GE_CMD_TRANSFERSRCW << 24) | ((ENV_VRAM_ADDR >> 24) << 16) | ENV_W;
+  sub[n++] = (GE_CMD_TRANSFERDST << 24) | (dst & 0xffffff);
+  sub[n++] = (GE_CMD_TRANSFERDSTW << 24) | ((dst >> 24) << 16) | ENV_W;
+  sub[n++] = GE_CMD_TRANSFERSRCPOS << 24;
+  sub[n++] = GE_CMD_TRANSFERDSTPOS << 24;
+  sub[n++] = (GE_CMD_TRANSFERSIZE << 24) | ((64 - 1) << 10) | (ENV_W - 1);
+  sub[n++] = GE_CMD_TRANSFERSTART << 24; // 16-bit pixels
+  sub[n++] = GE_CMD_TEXSYNC << 24;       // wait for the copy
+  sub[n++] = GE_CMD_TEXFLUSH << 24;      // drop cached texels of the old copy
+  sub[n++] = *lo;
+  sub[n++] = *hi;
+  sub[n++] = (GE_CMD_BASE << 24) | (ge_shadow[GE_CMD_BASE] & 0xffffff);
+  sub[n++] = GE_CMD_RET << 24;
+  while (n < ENVCOPY_WORDS)
+    sub[n++] = GE_CMD_NOP << 24;
+
+  for (i = 0; i < envcopy_count; i++) {
+    if (memcmp((u32 *)(ENVCOPY_POOL | 0xA0000000) + i * ENVCOPY_WORDS, sub, sizeof(sub)) == 0) {
+      entry = (u32 *)ENVCOPY_POOL + i * ENVCOPY_WORDS;
+      break;
+    }
+  }
+  if (!entry) {
+    if (envcopy_count >= ENVCOPY_MAX) {
+      envSkip(post, ESK_FULL, fbp_addr, fbw_addr);
+      return NULL;
+    }
+    memcpy((u32 *)(ENVCOPY_POOL | 0xA0000000) + envcopy_count * ENVCOPY_WORDS, sub, sizeof(sub));
+    entry = (u32 *)ENVCOPY_POOL + envcopy_count * ENVCOPY_WORDS;
+    envcopy_count++;
+  }
+
+  e.list = current;
+  e.base = state.base;
+  e.offset = state.offset;
+  e.hw = state.hw_depth;
+  if (push(&e) != 0) {
+    envSkip(post, ESK_STACK, fbp_addr, fbw_addr);
+    return NULL;
+  }
+  // Both slots are still ahead of the GE (walked in this call).
+  *lo = (GE_CMD_BASE << 24) | (((u32)entry >> 8) & 0x0f0000);
+  *hi = (GE_CMD_CALL << 24) | ((u32)entry & 0xffffff);
+  state.hw_depth++;
+  envs.swaps[post]++;
+  envs.runs[post]++;
+  if (!(envs.first_logged & (1U << post))) {
+    envs.first_logged |= 1U << post;
+    log("envcopy t=%u first %s swap at %08x: pair %08x %08x base %06x depth %u/%u -> %08x (%u)\n",
+        (unsigned int)diagNow(), post ? "post" : "pre", (unsigned int)lo, (unsigned int)sub[10],
+        (unsigned int)sub[11], (unsigned int)(sub[12] & 0xffffff), (unsigned int)(state.hw_depth - 1),
+        (unsigned int)(state.curr_stack - 1), (unsigned int)entry, (unsigned int)envcopy_count);
+  }
+  return entry;
 }
 
 // Viewport/scissor the GE holds now, as PSP-style pixels.
@@ -1467,43 +1624,64 @@ static void envDraw(void) {
     // The address the GE uses: the words as written (ours where rewritten).
     u32 tex = ((last_patched_word[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) |
               (last_patched_word[GE_CMD_TEXADDR0] & 0xffffff);
-    if (tex == ENV_VRAM_ADDR) {
+    if (tex == ENV_RAM_ADDR) {
       envs.sampled++;
     } else if ((tex & 0x0f000000) == 0x04000000) {
-      // A texture in real VRAM: either the game's own (dropped by default
-      // if it is in the native buffers) or one that set only TEXADDR0 and
-      // inherited our 0x04 high byte (would read VRAM instead of RAM).
+      // A texture in real VRAM the game addresses itself (none expected).
       envs.vramtex++;
       if (firstSeen(&seen_fbtex, tex ^ 0x80000000))
-        log("envmap: kept draw reads real VRAM %08x (inherited high byte?)\n", (unsigned int)tex);
+        log("envmap: kept draw reads real VRAM %08x\n", (unsigned int)tex);
     }
   }
 }
 
-// With the stats line: draws to and from the env map, texture words moved,
-// draws reading other real VRAM, and whether the VRAM env map is redrawn
-// (magenta left / sum changes between reports).
+// 32 words on a diagonal over the 8 KB map (uncached): how many still hold
+// the fill pattern, and a checksum.
+static u32 envSample(u32 addr, u32 pattern, u32 *fill) {
+  u32 i, w, sum = 0;
+  *fill = 0;
+  if (!envs.filled)
+    return 0;
+  for (i = 0; i < 32; i++) {
+    w = *(volatile u32 *)((addr | 0x40000000) + i * 252);
+    *fill += w == pattern;
+    sum = ((sum << 1) | (sum >> 31)) ^ w;
+  }
+  return sum;
+}
+
+// With the stats line: draws to and from the env map, swaps and sublist
+// runs (pre/post), and per map (VRAM: magenta left; RAM copies: cyan left)
+// whether it changed since the last report.
 static void envReport(void) {
-  u32 i, w, magenta = 0, sum = 0;
+  u32 vf, rf, pf, vs, rs, ps;
 
   if (!env_ram)
     return;
-  if (envs.filled) {
-    for (i = 0; i < 32; i++) {
-      w = *(volatile u32 *)((ENV_VRAM_ADDR | 0x40000000) + i * 252); // diagonal over 8 KB
-      magenta += w == ENV_PATTERN;
-      sum = ((sum << 1) | (sum >> 31)) ^ w;
-    }
-  }
-  log("envmap t=%u 3d=%u 2d=%u refl=%u retex=%u vramtex=%u map=%u/32 %08x%s\n",
+  vs = envSample(ENV_VRAM_ADDR, ENV_PATTERN, &vf);
+  rs = envSample(ENV_RAM_ADDR, ENV_CYAN, &rf);
+  ps = envSample(ENV_PRE_ADDR, ENV_CYAN, &pf);
+  log("envmap t=%u 3d=%u 2d=%u refl=%u vtex=%u swap=%u/%u run=%u/%u map=%u %08x%s ram=%u %08x%s "
+      "pre=%u %08x%s\n",
       (unsigned int)diagNow(), (unsigned int)envs.draws3d, (unsigned int)envs.draws2d,
-      (unsigned int)envs.sampled, (unsigned int)envs.retex, (unsigned int)envs.vramtex,
-      (unsigned int)magenta, (unsigned int)sum,
-      envs.filled && sum != envs.last_sum ? " changed" : "");
-  envs.last_sum = sum;
+      (unsigned int)envs.sampled, (unsigned int)envs.vramtex, (unsigned int)envs.swaps[0],
+      (unsigned int)envs.swaps[1], (unsigned int)envs.runs[0], (unsigned int)envs.runs[1],
+      (unsigned int)vf, (unsigned int)vs, envs.filled && vs != envs.last_sum ? "*" : "",
+      (unsigned int)rf, (unsigned int)rs, envs.filled && rs != envs.last_ram ? "*" : "",
+      (unsigned int)pf, (unsigned int)ps, envs.filled && ps != envs.last_pre ? "*" : "");
+  if (envs.skips_logged)
+    log("envcopy skips gap=%u split=%u offset=%u depth=%u full=%u stack=%u pool=%u\n",
+        (unsigned int)envs.skips[ESK_GAP], (unsigned int)envs.skips[ESK_SPLIT],
+        (unsigned int)envs.skips[ESK_OFFSET], (unsigned int)envs.skips[ESK_DEPTH],
+        (unsigned int)envs.skips[ESK_FULL], (unsigned int)envs.skips[ESK_STACK],
+        (unsigned int)envcopy_count);
+  envs.last_sum = vs;
+  envs.last_ram = rs;
+  envs.last_pre = ps;
   if (envs.draws3d && ++envs.env_reports == 2 && ord_state == 0)
     ord_state = 1;
-  envs.draws3d = envs.draws2d = envs.sampled = envs.retex = envs.vramtex = 0;
+  envs.draws3d = envs.draws2d = envs.sampled = envs.vramtex = 0;
+  envs.swaps[0] = envs.swaps[1] = envs.runs[0] = envs.runs[1] = 0;
 }
 
 static void ordNote(u32 type, u32 value, u32 width) {
@@ -1538,24 +1716,35 @@ static void ordFlush(void) {
   }
 }
 
-// Every 10 s while the env map is in use: its 8 KB (64x64 565) to
-// ms0:/ge_patch_envmap.bin, to look at it (tools/envmap.py).
-// dump_buf: the dev8 dump buffer (diagDump runs before this, never at once).
+// Every 10 s while the env map is in use, each 8 KB (64x64 565) map to a
+// file (tools/envmap.py makes pictures): the VRAM map, the RAM copy the
+// reflection reads (post) and the copy from before the env pass (pre).
+// All three are copied first, at a flip, so they come from about the same
+// frame; then written.
+static u32 env_snap[3][ENV_BYTES / 4];
+
 static void envDumpMap(void) {
+  static const char *const name[3] = {
+    "ms0:/ge_patch_envmap.bin", "ms0:/ge_patch_envmap_ram.bin", "ms0:/ge_patch_envmap_pre.bin",
+  };
+  static const u32 addr[3] = { ENV_VRAM_ADDR, ENV_RAM_ADDR, ENV_PRE_ADDR };
   static u32 last = 0;
   u32 now = sceKernelGetSystemTimeLow();
   SceUID fd;
-  int k1;
+  int i, k1;
 
   if (!env_ram || !envs.filled || (u32)(now - last) < 10000000U)
     return;
   last = now;
-  memcpy(dump_buf, (void *)(ENV_VRAM_ADDR | 0x40000000), ENV_BYTES);
+  for (i = 0; i < 3; i++)
+    memcpy(env_snap[i], (void *)(addr[i] | 0x40000000), ENV_BYTES);
   k1 = pspSdkSetK1(0);
-  fd = sceIoOpen("ms0:/ge_patch_envmap.bin", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-  if (fd >= 0) {
-    sceIoWrite(fd, dump_buf, ENV_BYTES);
-    sceIoClose(fd);
+  for (i = 0; i < 3; i++) {
+    fd = sceIoOpen(name[i], PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd >= 0) {
+      sceIoWrite(fd, env_snap[i], ENV_BYTES);
+      sceIoClose(fd);
+    }
   }
   pspSdkSetK1(k1);
 }
@@ -1576,6 +1765,7 @@ void patchGeList(u32 *list, u32 *stall) {
   StackEntry *stack_entry;
   StackEntry stack_entry_buf;
 
+  walk_id++;
   for (; list && (!stall || (stall && list != stall)); list++) {
     // if (checkAddress((u32)list) < 0)
       // goto finish;
@@ -1643,8 +1833,12 @@ void patchGeList(u32 *list, u32 *stall) {
         stack_entry = &stack_entry_buf;
         stack_entry->list = list;
         stack_entry->offset = state.offset;
+        stack_entry->hw = state.hw_depth;
         if (push(stack_entry) == 0) {
           list = (u32 *)(state.address - 4);
+          state.hw_depth++;
+          if (env_ram && inEnvCopyPool(state.address))
+            envs.runs[envCopyIsPost((u32 *)state.address)]++;
         } else {
           stats.overflow++;
         }
@@ -1667,6 +1861,7 @@ void patchGeList(u32 *list, u32 *stall) {
         if (stack_entry) {
           list = stack_entry->list;
           state.offset = stack_entry->offset;
+          state.hw_depth = stack_entry->hw;
         }
         break;
 
@@ -1697,6 +1892,7 @@ void patchGeList(u32 *list, u32 *stall) {
                 stack_entry->list = list;
                 stack_entry->base = state.base;
                 stack_entry->offset = state.offset;
+                stack_entry->hw = state.hw_depth;
                 if (push(stack_entry) == 0)
                   list = (u32 *)(target - 4);
                 break;
@@ -1708,6 +1904,7 @@ void patchGeList(u32 *list, u32 *stall) {
                   list = stack_entry->list;
                   state.base = stack_entry->base;
                   state.offset = stack_entry->offset;
+                  state.hw_depth = stack_entry->hw;
                 }
                 break;
 
@@ -1958,6 +2155,7 @@ exit_loop:
             *list = (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
           state.framebufptr = op;
           state.framebufptr_addr = list;
+          state.framebufptr_walk = walk_id;
         } else {
           u16 pitch = (op & 0xffff) != 512 ? (op & 0xffff) : 960;
           if (env_ram && pitch == ENV_W)
@@ -1966,6 +2164,7 @@ exit_loop:
             *list = (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch;
           state.framebufwidth = op;
           state.framebufwidth_addr = list;
+          state.framebufwidth_walk = walk_id;
         }
 
         if (state.framebufptr && state.framebufwidth) {
@@ -1974,6 +2173,7 @@ exit_loop:
           u32 pitch = state.framebufwidth & 0xffff;
           // Re-sent lists hold our words: offset 1fe000 and width 64 either way.
           int env = env_ram && fbp == ENV_FBP && pitch == ENV_W;
+          int was_env = env_now;
 
           state.framebuf = FAKE_VRAM | fbp;
 
@@ -2016,6 +2216,16 @@ exit_loop:
 
           state.framebufptr = 0;
           state.framebufwidth = 0;
+
+          // dev14: copy the env map to RAM at the switch away from it
+          // (post) and, for diagnostics, at the switch to it (pre). The
+          // walker follows the new CALL at once, like a re-walk would.
+          if (env_ram && was_env != env) {
+            u32 *sub = envCopySwap(was_env, list, state.framebufptr_addr, state.framebufwidth_addr,
+                                   state.framebufptr_walk, state.framebufwidth_walk);
+            if (sub)
+              list = sub - 1;
+          }
         }
 
         break;
@@ -2058,19 +2268,12 @@ exit_loop:
 
         if (state.texbufptr[index] && state.texbufwidth[index]) {
           u32 texaddr = ((state.texbufwidth[index] & 0x0f0000) << 8) | (state.texbufptr[index] & 0xffffff);
-          if (env_ram && (texaddr == ENV_RAM_ADDR || texaddr == ENV_VRAM_ADDR)) {
-            // Experiment A: sample the env map where the GE draws it (a
-            // re-sent list already holds 0x041fe000).
-            u32 *tbw = state.texbufwidth_addr[index];
-            u32 word = (*tbw & 0xff00ffff) | ((ENV_VRAM_ADDR >> 24) << 16);
-            if (*tbw != word) {
-              *tbw = word;
-              envs.retex++;
-            }
-            last_patched_word[GE_CMD_TEXBUFWIDTH0 + index] = word;
+          if (env_ram && texaddr == ENV_RAM_ADDR) {
+            // dev14: the reflection samples the RAM copy where the game's
+            // words point (the env target is not in fbreg, so not dropped).
             state.ignore_texture = 0;
             if (firstSeen(&seen_fbtex, texaddr))
-              log("texture %08x is the env map: reads VRAM 041fe000\n", (unsigned int)texaddr);
+              log("texture %08x is the env map: reads the RAM copy\n", (unsigned int)texaddr);
           } else if (texaddr != state.framebuf && findFramebuf(texaddr) >= 0) {
             state.ignore_texture = 1;
             if (firstSeen(&seen_fbtex, texaddr))
@@ -2492,7 +2695,7 @@ int module_start(SceSize args, void *argp) {
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540, copy to RAM" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;

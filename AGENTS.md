@@ -13,6 +13,7 @@ Personal hobby fork of TheOfficialFloW/GePatch (GPL v2) for the owner's PS Vita 
 
 ## Memory map (PSP RAM; "Force high memory layout" must be off)
 `0x0A000000` fake VRAM (4 MB, handed to the game) · `0x0A400000` native display buffer (Adrenaline reads it) · `0x0A600000` unused (upstream VERTICES_BUFFER) · `0x0A800000` copy list. None of it is allocated: upstream just writes there.
+- Exception (owner, 2026-12-17, dev14): lists the GE runs stay with the copy list in p11: restore list `0x0A800400`, env-copy sublists `0x0A800800` (1 KB), pre-env copy `0x0A800C00` (8 KB). The GE is proven to run lists there; whether it can read kernel RAM (module .bss) is untested, and a failed CALL hangs the GE. Same exposure as the copy list.
 - On isage's Adrenaline 8 that RAM is partition 11 (starts at `0x0A000000` with 24 MB user RAM; v8.0.2 default p2 24 MB + p11 16 MB, `systemctrl/src/main.c:294`). "Try Extra RAM" loads userland plugins at its bottom; Inferno's ISO cache and systemctrl's malloc allocate from its top. So other game plugins can collide with GePatch there; that's an upstream risk, not new. New state therefore goes in the module's own memory (the patch table is a 64 KB `.bss` array), never in that RAM.
 
 ## Decisions
