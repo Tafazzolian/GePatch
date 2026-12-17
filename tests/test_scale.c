@@ -218,6 +218,20 @@ static void check_psp_res_axis(float scale, float center, unsigned int game16, i
   CHECK(r == SCREEN_RESENT && out == word(GE_CMD_SCISSOR2, (63 << 10) | 63), "scissor kept");
 }
 
+/* The env pass (Y) after the main pass's offset was scaled with `pivot`. */
+static void check_psp_res_axis_cur(float scale, float center, unsigned int game16, int pivot) {
+  unsigned int cur16 = scaleOffset16K(game16, pivot), out;
+  float ndc;
+  reset();
+  pspResScreenWord(table, 1, 0x08a00000, word(GE_CMD_VIEWPORTYCENTER, f24(center)), game16, cur16, &out);
+  for (ndc = -1.0f; ndc <= 1.0f; ndc += 0.25f) {
+    float want = pixel(scale, center, game16, ndc);
+    float got = pixel(scale, f24ToFloat(out), cur16, ndc);
+    CHECK(fabsf(want - got) < 0.01f, "env pivot %d ndc=%.2f want %.3f got %.3f", pivot, ndc, want, got);
+    CHECK(got >= 0.0f && got <= 64.0f, "env point %.3f inside the 64x64 target", got);
+  }
+}
+
 static void test_psp_res_pass(void) {
   unsigned int out;
   check_psp_res_axis(32.0f, 1840.0f, 1808 << 4, 1);
@@ -228,6 +242,70 @@ static void test_psp_res_pass(void) {
   reset();
   pspResScreenWord(table, 1, 0x08a00000, word(GE_CMD_VIEWPORTXCENTER, f24(2048.0f)), 1808 << 4, 1808 << 4, &out);
   CHECK(f24ToFloat(out) == 2048.0f, "center unchanged with the game's offset in place");
+}
+
+/* dev17: Y pivot 3048 (Down). Ridge Racers' Y words (dev16 log: offset
+ * 1912, centres 1941 and 2048, scale -136): every pixel exactly 2x, the
+ * screen at drawing rows 776-1319, so the room is 388 PSP px above (2x:
+ * 888) and 1388 below (2x: 888). */
+static void check_pivot_y(float scale, float center, unsigned int offset16, int pivot) {
+  unsigned int out, s2, c2, o2;
+  float ndc;
+  reset();
+  scaleScreenWordPivot(table, 1, 0x08c00000, word(GE_CMD_OFFSETY, offset16), NATIVE_H - 1, pivot, &out);
+  o2 = out & 0xffff;
+  scaleScreenWordPivot(table, 1, 0x08c00004, word(GE_CMD_VIEWPORTYSCALE, f24(scale)), NATIVE_H - 1, pivot, &out);
+  s2 = out & 0xffffff;
+  scaleScreenWordPivot(table, 1, 0x08c00008, word(GE_CMD_VIEWPORTYCENTER, f24(center)), NATIVE_H - 1, pivot, &out);
+  c2 = out & 0xffffff;
+  for (ndc = -1.0f; ndc <= 1.0f; ndc += 0.125f) {
+    float want = 2.0f * pixel(scale, center, offset16, ndc);
+    float got = pixel(f24ToFloat(s2), f24ToFloat(c2), o2, ndc);
+    CHECK(fabsf(want - got) < 0.01f, "pivot %d centre %.0f ndc=%.3f want %.3f got %.3f", pivot, center, ndc, want, got);
+  }
+  CHECK(o2 == (unsigned int)(2 * (int)offset16 - pivot * 16), "pivot %d offset %u", pivot, o2 / 16);
+}
+
+static void test_pivot_y(void) {
+  unsigned int out, o2;
+  int pivot;
+  check_pivot_y(-136.0f, 1941.0f, 1912 << 4, PIVOT_Y_DOWN);
+  check_pivot_y(-136.0f, 2048.0f, 1912 << 4, PIVOT_Y_DOWN);
+  check_pivot_y(-136.0f, 1941.0f, 1912 << 4, PIVOT);
+  /* The words themselves. */
+  reset();
+  scaleScreenWordPivot(table, 1, 0x08c00000, word(GE_CMD_OFFSETY, 0x7780), NATIVE_H - 1, PIVOT_Y_DOWN, &out);
+  CHECK((out & 0xffff) == 776 * 16, "RR offset y 1912 -> 776 (got %u)", (out & 0xffff) / 16);
+  scaleScreenWordPivot(table, 1, 0x08c00004, word(GE_CMD_VIEWPORTYCENTER, f24(1941.0f)), NATIVE_H - 1, PIVOT_Y_DOWN, &out);
+  CHECK(f24ToFloat(out) == 834.0f, "RR centre y 1941 -> 834 (got %f)", f24ToFloat(out));
+  /* X keeps 2048 on the same boot. */
+  scaleScreenWordPivot(table, 1, 0x08c00008, word(GE_CMD_OFFSETX, 0x7100), NATIVE_H - 1, PIVOT_Y_DOWN, &out);
+  CHECK((out & 0xffff) == 1568 * 16, "offset x 1808 -> 1568 (got %u)", (out & 0xffff) / 16);
+  scaleScreenWordPivot(table, 1, 0x08c0000c, word(GE_CMD_VIEWPORTXCENTER, f24(2048.0f)), NATIVE_H - 1, PIVOT_Y_DOWN, &out);
+  CHECK(f24ToFloat(out) == 2048.0f, "centre x 2048 kept");
+  /* Room around the screen, in PSP pixels: drawing rows 0..4095 hold
+   * (2o - K) rows above the screen and 4096 - (2o - K) - 544 below. */
+  for (pivot = PIVOT; pivot <= PIVOT_Y_DOWN; pivot += PIVOT_Y_DOWN - PIVOT) {
+    o2 = scaleOffset16K(1912 << 4, pivot) / 16;
+    if (pivot == PIVOT)
+      CHECK(o2 / 2 == 888 && (4096 - o2 - NATIVE_H) / 2 == 888, "2048: room 888/888 (got %u/%u)", o2 / 2, (4096 - o2 - NATIVE_H) / 2);
+    else
+      CHECK(o2 / 2 == 388 && (4096 - o2 - NATIVE_H) / 2 == 1388, "3048: room 388/1388 (got %u/%u)", o2 / 2, (4096 - o2 - NATIVE_H) / 2);
+  }
+  /* Offsets that can't be doubled with K=3048 are flagged. */
+  CHECK(!offsetIsUnusualK(1912 << 4, PSP_H, PIVOT_Y_DOWN), "1912 usual for 3048");
+  CHECK(offsetIsUnusualK(1523 << 4, PSP_H, PIVOT_Y_DOWN), "1523 unusual for 3048");
+  CHECK(!offsetIsUnusualK(1524 << 4, PSP_H, PIVOT_Y_DOWN), "1524 usual for 3048");
+  CHECK(!offsetIsUnusual(1024 << 4, PSP_H) && offsetIsUnusual(1023 << 4, PSP_H), "2048 limit unchanged");
+  /* Re-sent: left alone, as with 2048. */
+  reset();
+  scaleScreenWordPivot(table, 1, 0x08c00000, word(GE_CMD_OFFSETY, 0x7780), NATIVE_H - 1, PIVOT_Y_DOWN, &out);
+  CHECK(scaleScreenWordPivot(table, 1, 0x08c00000, out, NATIVE_H - 1, PIVOT_Y_DOWN, &o2) == SCREEN_RESENT && o2 == out,
+        "re-sent offset untouched");
+  /* dev10's PSP-res env pass inherits the new offset (776): its centre
+   * shift still puts every point where the PSP did (64x64 target). */
+  CHECK(f24ToFloat(pspResCenter(f24(1944.0f), 1912 << 4, 776 << 4)) == 808.0f, "RR env y centre 808");
+  check_psp_res_axis_cur(-32.0f, 1944.0f, 1912 << 4, PIVOT_Y_DOWN);
 }
 
 /* dev12: corners limited to row 540; a re-sent clamped word is left alone. */
@@ -310,6 +388,7 @@ int main(void) {
   test_vertex_guard();
   test_f24();
   test_max_y();
+  test_pivot_y();
   test_psp_res_pass();
   test_viewport();
   test_corners();

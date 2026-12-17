@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev16"
+#define GEPATCH_DEV_VERSION "dev17"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -164,6 +164,24 @@ static int env_ram = 0;
 static u32 depth_base = VRAM_DEPTH_BUFFER_OFFSET;
 // Last native row of scaled scissor/region corners.
 static u32 max_row = HEIGHT - 1;
+// dev17 (Down): pivot of the Y centre/offset words (scale.h PIVOT_Y_DOWN):
+// the native screen sits higher in the 4096-px drawing space, more room
+// below it (guard-band theory for Ridge Racers' orange slab).
+static int pivot_y = PIVOT;
+
+// dev17: D-pad Right = dry walk, the frame-rate split (STATUS Next 3). The
+// GE hooks walk every list with the default rules, but nothing is written
+// (list words, vertices) and nothing is copied; the game keeps real VRAM,
+// so it runs at PSP res. Real-VRAM addresses are read as fake VRAM, so the
+// decisions (and their counters) match a default boot. Every write into a
+// game list goes through PUT.
+static int dry_walk = 0;
+static volatile u32 dry_sum; // keeps the dry vertex reads
+#define PUT(p, v) do { if (!dry_walk) *(p) = (v); } while (0)
+
+static u32 dryAddr(u32 a) {
+  return dry_walk && (a & 0x0f000000) == 0x04000000 ? FAKE_VRAM | (a & 0x1fffff) : a;
+}
 
 // dev12: order of render-target switches, clears and flips over two frames
 // of a race, for the copy-to-RAM alternative (does the env pass come before
@@ -242,7 +260,12 @@ static struct {
   u32 v2d_dbl;    // dev16 (Down): 2D draws doubled with the guard on
   u32 v2d_skip;   // ...left alone: positions we doubled already
   u32 v2d_evict;  // ...guard-table evictions (a static buffer may get doubled again)
+  u32 walks;      // dev17 (S1): walker calls timed
+  u32 walk_us;    // ...time in the walker, cache flush excluded
+  u32 flush_us;   // ...time in its cache flush after each walk
+  u32 walk_max;   // ...largest walker + flush time between two flips
 } stats;
+static u32 walk_frame_us; // walker + flush time since the last flip
 
 // ---- dev8: render-target diagnostics (log only, no behaviour change) ----
 // STATUS.md Next 1: Ridge Racers' car body renders black. Theory: the car
@@ -1264,6 +1287,11 @@ static unsigned int patch_clock = 0; // +1 per enqueued list
 // the walker's kernel-stack frame as it was (AGENTS.md Decisions).
 static VertEntry vert_table[VERT_TABLE_SIZE];
 
+// dev17 (Right): the dry walk reads a 2D draw's positions instead of doubling.
+static __attribute__((noinline)) void dryVertRead(u32 addr, u32 n, u32 stride, int pos_size) {
+  dry_sum ^= vertSum((const void *)addr, n, stride, pos_size);
+}
+
 static __attribute__((noinline)) int vertGuardSeen(u32 addr, u32 n, u32 stride, int pos_size) {
   return vertSeen(vert_table, addr, vertSum((const void *)addr, n, stride, pos_size), patch_clock);
 }
@@ -1331,7 +1359,7 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
     if (axis >= 0)
       ofs_game[axis] = ofs_cur[axis] = data & 0xffff;
     if (result != SCREEN_RESENT) {
-      *list = new_word;
+      PUT(list, new_word);
       stats.screen++;
     }
     if (firstSeen(&seen_envscreen, word))
@@ -1342,7 +1370,7 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
 
   if (env_ram && axis >= 0)
     ofs_game[axis] = screenOriginal(patch_table, (u32)list, word) & 0xffff;
-  result = scaleScreenWordMax(patch_table, patch_clock, (u32)list, word, max_row, &new_word);
+  result = scaleScreenWordPivot(patch_table, patch_clock, (u32)list, word, max_row, pivot_y, &new_word);
   if (env_ram && axis >= 0)
     ofs_cur[axis] = new_word & 0xffff;
 
@@ -1351,14 +1379,15 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
     return;
   }
 
-  *list = new_word;
+  PUT(list, new_word);
   stats.screen++;
   if (result == SCREEN_EVICTED)
     stats.evict++;
 
   if (firstSeen(&seen_screen, word)) {
     int unusual = (cmd == GE_CMD_OFFSETX || cmd == GE_CMD_OFFSETY) &&
-                  offsetIsUnusual(data & 0xffff, cmd == GE_CMD_OFFSETX ? PSP_W : PSP_H);
+                  offsetIsUnusualK(data & 0xffff, cmd == GE_CMD_OFFSETX ? PSP_W : PSP_H,
+                                   cmd == GE_CMD_OFFSETY ? pivot_y : PIVOT);
     log("screen cmd=%02x %06x -> %06x%s\n", (unsigned int)cmd, (unsigned int)data,
         (unsigned int)(new_word & 0xffffff), unusual ? " (unusual offset: not exact)" : "");
   }
@@ -2059,6 +2088,7 @@ void patchGeList(u32 *list, u32 *stall) {
 
   StackEntry *stack_entry;
   StackEntry stack_entry_buf;
+  u32 walk_t0 = sceKernelGetSystemTimeLow();
 
   walk_id++;
   for (; list && (!stall || (stall && list != stall)); list++) {
@@ -2246,7 +2276,7 @@ void patchGeList(u32 *list, u32 *stall) {
           else
             stats.nop_tex++;
           diagDraw(state.ignore_framebuf ? DK_DROP_FB : DK_DROP_TEX);
-          *list = 0;
+          PUT(list, 0);
           break;
         }
         diagDraw(DK_KEPT);
@@ -2310,12 +2340,12 @@ void patchGeList(u32 *list, u32 *stall) {
               stats.nop_inh++;
           }
           diagDraw(state.ignore_framebuf ? DK_DROP_FB : DK_DROP_TEX);
-          *list = 0;
+          PUT(list, 0);
           break;
         }
         if (clutDrop()) {
           stats.nop_clut++;
-          *list = 0;
+          PUT(list, 0);
           break;
         }
         diagDraw(DK_KEPT);
@@ -2348,6 +2378,15 @@ void patchGeList(u32 *list, u32 *stall) {
 
           int pos = (state.vertex_type & GE_VTYPE_POS_MASK) >> GE_VTYPE_POS_SHIFT;
           int pos_size = possize[pos] / 3;
+
+          // dev17 (Right): read every position once, write nothing.
+          if (dry_walk) {
+            if ((pos_size == 2 || pos_size == 4) && upper > lower)
+              dryVertRead(state.vertex_addr + lower * vertex_size + pos_off, upper - lower, vertex_size,
+                          pos_size);
+            AdvanceVerts(count, vertex_size);
+            break;
+          }
 
           // dev16 (Down): positions this plugin doubled already (the same
           // sprite drawn again, a static buffer) are left alone (scale.h).
@@ -2464,7 +2503,7 @@ exit_loop:
       case GE_CMD_LOADCLUT:
       {
         // dev16: a palette read from a render target of this list.
-        u32 clut = ((ge_shadow[GE_CMD_CLUTADDRUPPER] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_CLUTADDR] & 0xffffff);
+        u32 clut = dryAddr(((ge_shadow[GE_CMD_CLUTADDRUPPER] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_CLUTADDR] & 0xffffff));
         int f = (data & 0x3f) ? findFramebuf(clut) : -1;
         clut_loaded = clut;
         state.ignore_clut = env_ram && f >= 0 && fbreg[f].ignored && clut != state.framebuf;
@@ -2478,7 +2517,7 @@ exit_loop:
       case GE_CMD_FRAMEBUFPIXFORMAT:
         // Reads back 565 when the list is re-sent (already rewritten).
         game_fb_format = data & 3;
-        *list = (cmd << 24) | PIXELFORMAT;
+        PUT(list, (cmd << 24) | PIXELFORMAT);
         break;
 
       case GE_CMD_FRAMEBUFPTR:
@@ -2493,16 +2532,16 @@ exit_loop:
         // below if the pair turns out to be another target.
         if (cmd == GE_CMD_FRAMEBUFPTR) {
           if (!(env_ram && data == ENV_FBP))
-            *list = (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
+            PUT(list, (cmd << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff));
           state.framebufptr = op;
           state.framebufptr_addr = list;
           state.framebufptr_walk = walk_id;
         } else {
           u16 pitch = (op & 0xffff) != 512 ? (op & 0xffff) : 960;
           if (env_ram && pitch == ENV_W)
-            *list = (cmd << 24) | ((ENV_VRAM_ADDR >> 24) << 16) | ENV_W;
+            PUT(list, (cmd << 24) | ((ENV_VRAM_ADDR >> 24) << 16) | ENV_W);
           else
-            *list = (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch;
+            PUT(list, (cmd << 24) | ((VRAM_DRAW_BUFFER_OFFSET >> 24) << 16) | pitch);
           state.framebufwidth = op;
           state.framebufwidth_addr = list;
           state.framebufwidth_walk = walk_id;
@@ -2519,8 +2558,8 @@ exit_loop:
           state.framebuf = FAKE_VRAM | fbp;
 
           if (env) {
-            *state.framebufptr_addr = (GE_CMD_FRAMEBUFPTR << 24) | ENV_FBP;
-            *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((ENV_VRAM_ADDR >> 24) << 16) | ENV_W;
+            PUT(state.framebufptr_addr, (GE_CMD_FRAMEBUFPTR << 24) | ENV_FBP);
+            PUT(state.framebufwidth_addr, (GE_CMD_FRAMEBUFWIDTH << 24) | ((ENV_VRAM_ADDR >> 24) << 16) | ENV_W);
             last_patched_word[GE_CMD_FRAMEBUFPTR] = *state.framebufptr_addr;
             last_patched_word[GE_CMD_FRAMEBUFWIDTH] = *state.framebufwidth_addr;
             state.ignore_framebuf = 0;
@@ -2528,13 +2567,13 @@ exit_loop:
           } else {
             if (env_ram && fbp == ENV_FBP) {
               // Offset left at walk time, but the width says another target.
-              *state.framebufptr_addr = (GE_CMD_FRAMEBUFPTR << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff);
+              PUT(state.framebufptr_addr, (GE_CMD_FRAMEBUFPTR << 24) | (VRAM_DRAW_BUFFER_OFFSET & 0xffffff));
               last_patched_word[GE_CMD_FRAMEBUFPTR] = *state.framebufptr_addr;
             }
             if (pitch == 512 || pitch == 960) {
               state.ignore_framebuf = 0;
             } else {
-              *state.framebufwidth_addr = (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0;
+              PUT(state.framebufwidth_addr, (GE_CMD_FRAMEBUFWIDTH << 24) | ((VRAM_1KB >> 24) << 16) | 0);
               last_patched_word[GE_CMD_FRAMEBUFWIDTH] = *state.framebufwidth_addr;
               state.ignore_framebuf = 1;
             }
@@ -2583,11 +2622,11 @@ exit_loop:
       }
 
       case GE_CMD_ZBUFPTR:
-        *list = (cmd << 24) | (depth_base & 0xffffff);
+        PUT(list, (cmd << 24) | (depth_base & 0xffffff));
         break;
 
       case GE_CMD_ZBUFWIDTH:
-        *list = (cmd << 24) | ((depth_base >> 24) << 16) | PITCH;
+        PUT(list, (cmd << 24) | ((depth_base >> 24) << 16) | PITCH);
         break;
 
       case GE_CMD_TEXADDR0:
@@ -2619,7 +2658,7 @@ exit_loop:
 
         if (state.texbufptr[index] && state.texbufwidth[index]) {
           state.ignore_inherited = 0;
-          u32 texaddr = ((state.texbufwidth[index] & 0x0f0000) << 8) | (state.texbufptr[index] & 0xffffff);
+          u32 texaddr = dryAddr(((state.texbufwidth[index] & 0x0f0000) << 8) | (state.texbufptr[index] & 0xffffff));
           if (env_ram && texaddr == ENV_RAM_ADDR) {
             // dev14: the reflection samples the RAM copy where the game's
             // words point (the env target is not in fbreg, so not dropped).
@@ -2654,10 +2693,10 @@ exit_loop:
       // Block transfers (GE memcpy between buffers).
       case GE_CMD_TRANSFERSTART:
       {
-        u32 src = ((state.ge_cmd[GE_CMD_TRANSFERSRCW] & 0xff0000) << 8) |
-                  (state.ge_cmd[GE_CMD_TRANSFERSRC] & 0xffffff);
-        u32 dst = ((state.ge_cmd[GE_CMD_TRANSFERDSTW] & 0xff0000) << 8) |
-                  (state.ge_cmd[GE_CMD_TRANSFERDST] & 0xffffff);
+        u32 src = dryAddr(((state.ge_cmd[GE_CMD_TRANSFERSRCW] & 0xff0000) << 8) |
+                          (state.ge_cmd[GE_CMD_TRANSFERSRC] & 0xffffff));
+        u32 dst = dryAddr(((state.ge_cmd[GE_CMD_TRANSFERDSTW] & 0xff0000) << 8) |
+                          (state.ge_cmd[GE_CMD_TRANSFERDST] & 0xffffff));
         u32 dstw = state.ge_cmd[GE_CMD_TRANSFERDSTW] & 0xffff;
         u32 w = (state.ge_cmd[GE_CMD_TRANSFERSIZE] & 0x3ff) + 1;
         u32 h = ((state.ge_cmd[GE_CMD_TRANSFERSIZE] >> 10) & 0x3ff) + 1;
@@ -2668,7 +2707,7 @@ exit_loop:
         if (fixes_enabled) {
           if (inNativeVram(dst)) {
             // Would overwrite the native color/depth buffers.
-            *list = 0;
+            PUT(list, 0);
             dropped = 1;
           } else if (from_target) {
             // A copy of a render target: the copy is garbage too, so treat
@@ -2720,7 +2759,15 @@ exit_loop:
   }
 
 finish:
-  sceKernelDcacheWritebackInvalidateAll();
+  {
+    u32 t1 = sceKernelGetSystemTimeLow(), t2;
+    sceKernelDcacheWritebackInvalidateAll();
+    t2 = sceKernelGetSystemTimeLow();
+    stats.walks++;
+    stats.walk_us += t1 - walk_t0;
+    stats.flush_us += t2 - t1;
+    walk_frame_us += t2 - walk_t0;
+  }
 }
 
 void *(* _sceGeEdramGetAddr)(void);
@@ -2779,9 +2826,9 @@ int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
 int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
   stats.lists++;
   patch_clock++;
-  if (state.has_draws)
+  if (state.has_draws && !dry_walk)
     copyFrameBuffer();
-  if (restore_pending && !videoPlaybackActive())
+  if (restore_pending && !dry_walk && !videoPlaybackActive())
     restoreGeState();
   resetGeState();
   patchGeList((u32 *)((u32)list & 0x0fffffff), (u32 *)((u32)stall & 0x0fffffff));
@@ -2833,6 +2880,21 @@ static __attribute__((noinline)) void reportDev16(void) {
       (unsigned int)stats.nop_clut);
 }
 
+// dev17 (S1): the walker's own time on every boot that walks lists; per
+// flip = what it adds to each frame on the game's thread (GPU time unseen).
+static __attribute__((noinline)) void reportWalk(void) {
+  u32 f = stats.flips ? stats.flips : 1;
+  log("walk t=%u walks=%u walker=%uus flush=%uus; per flip %u+%u us, max %u us\n", (unsigned int)diagNow(),
+      (unsigned int)stats.walks, (unsigned int)stats.walk_us, (unsigned int)stats.flush_us,
+      (unsigned int)(stats.walk_us / f), (unsigned int)(stats.flush_us / f), (unsigned int)stats.walk_max);
+}
+
+static void walkFlip(void) {
+  if (walk_frame_us > stats.walk_max)
+    stats.walk_max = walk_frame_us;
+  walk_frame_us = 0;
+}
+
 // One "stats" line every 5 s for the first minute, then every 60 s.
 static __attribute__((noinline)) void reportStats(void) {
   static u32 last_report = 0;
@@ -2860,6 +2922,8 @@ static __attribute__((noinline)) void reportStats(void) {
   envReport();
   if (env_ram)
     reportDev16();
+  if (stats.walks)
+    reportWalk();
 
   memset(&stats, 0, sizeof(stats));
   last_report = now;
@@ -2877,6 +2941,7 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   }
 
   stats.flips++;
+  walkFlip();
   reportStats();
   diagDump();
   capFlip();
@@ -3007,6 +3072,7 @@ int sceDisplaySetFrameBufCounted(void *topaddr, int bufferwidth, int pixelformat
     logGameInfo();
   }
   stats.flips++;
+  walkFlip();
   reportStats();
   return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
 }
@@ -3030,6 +3096,28 @@ int module_start(SceSize args, void *argp) {
     }
     return 0;
   }
+  // dev17: D-pad Right = dry walk (see dry_walk): list hooks and the flip
+  // counter only. No VRAM hooks (the game keeps real VRAM: PSP res), no
+  // movie hooks, no frame copy.
+  if ((pad.Buttons & PSP_CTRL_RIGHT) && sceKernelInitApitype() < 0x200) {
+    dry_walk = 1;
+    log("GePatchDev %s: Right held, dry walk (default rules, nothing written or copied, PSP res), flips counted\n",
+        GEPATCH_DEV_VERSION);
+    _sceGeGetList = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x67B01D8E);
+    _sceGeListUpdateStallAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE0D68148);
+    _sceGeListEnQueue = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xAB49E76A);
+    _sceGeListEnQueueHead = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1C0D95A6);
+    _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
+    patchSyscall("sceGeListUpdateStallAddr", (void *)_sceGeListUpdateStallAddr, sceGeListUpdateStallAddrPatched);
+    patchSyscall("sceGeListEnQueue", (void *)_sceGeListEnQueue, sceGeListEnQueuePatched);
+    patchSyscall("sceGeListEnQueueHead", (void *)_sceGeListEnQueueHead, sceGeListEnQueueHeadPatched);
+    patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufCounted);
+    if (!_sceGeGetList)
+      log("hook MISSING sceGeGetList (stall updates not walked)\n");
+    sceKernelDcacheWritebackInvalidateAll();
+    sceKernelIcacheClearAll();
+    return 0;
+  }
 
   if (pad.Buttons & PSP_CTRL_UP) {
     fixes_enabled = 0;
@@ -3049,6 +3137,7 @@ int module_start(SceSize args, void *argp) {
   if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     env_ram = 1;
     max_row = ENV_MAX_Y;
+    pivot_y = PIVOT_Y_DOWN;
     memset((void *)((DISPLAY_BUFFER | 0x40000000) + (ENV_MAX_Y + 1) * PITCH * 2), 0,
            (HEIGHT - ENV_MAX_Y - 1) * PITCH * 2);
   }
@@ -3056,7 +3145,7 @@ int module_start(SceSize args, void *argp) {
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540, copy to RAM, composite drop, 2d guard, clut drop" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, y pivot 3048" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;

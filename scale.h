@@ -38,19 +38,38 @@ static inline unsigned int floatToF24(float f) {
  * Pixel x on the PSP = xscale * ndc + xcenter - offsetx (drawing space is
  * 0..4095, offset in 1/16 pixel). Doubling the result needs
  *   scale' = 2*scale, center' = 2*center - K, offset' = 2*offset - K
- * for one pivot K. K is fixed at 2048, so each word is scaled on its own:
+ * for one pivot K per axis. K is fixed (2048; Y on a dev17 Down boot: 3048),
+ * so each word is scaled on its own:
  * a center must not depend on an offset set elsewhere (dev2 did that, and
  * libGu's init list, which sets offset 0, pushed LocoRoco's center to 4096).
  * Every game seen so far keeps center/offset near 2048. An offset below
- * 1024 can't be doubled this way (it clamps to 0); it is logged as unusual.
+ * K/2 can't be doubled this way (it clamps to 0); it is logged as unusual.
  */
-static inline int offsetIsUnusual(unsigned int offset16, int dim) {
-  int scaled = 2 * (int)offset16 - 2048 * 16;
+#define PIVOT 2048
+
+/*
+ * dev17 (D-pad Down): Y may use another pivot. Pixels stay where they are,
+ * but the screen moves within the 4096-px drawing space: with offset o the
+ * screen starts at drawing row 2o - K, so a larger K moves it up, leaving
+ * more room below it and less above. The GE is thought to drop a whole
+ * triangle with a vertex outside the drawing space (guard band); after 2x
+ * the room around the screen is halved in PSP pixels (STATUS Next 3, the
+ * orange slab over Ridge Racers' near road). Centre and offset of one axis
+ * must use the same K.
+ */
+#define PIVOT_Y_DOWN 3048
+
+static inline int offsetIsUnusualK(unsigned int offset16, int dim, int pivot) {
+  int scaled = 2 * (int)offset16 - pivot * 16;
   return scaled < 0 || scaled + 2 * dim * 16 > 4096 * 16;
 }
 
-static inline unsigned int scaleOffset16(unsigned int offset16) {
-  int v = 2 * (int)offset16 - 2048 * 16;
+static inline int offsetIsUnusual(unsigned int offset16, int dim) {
+  return offsetIsUnusualK(offset16, dim, PIVOT);
+}
+
+static inline unsigned int scaleOffset16K(unsigned int offset16, int pivot) {
+  int v = 2 * (int)offset16 - pivot * 16;
   if (v < 0)
     v = 0;
   if (v > 0xffff)
@@ -58,12 +77,20 @@ static inline unsigned int scaleOffset16(unsigned int offset16) {
   return (unsigned int)v;
 }
 
+static inline unsigned int scaleOffset16(unsigned int offset16) {
+  return scaleOffset16K(offset16, PIVOT);
+}
+
 static inline unsigned int scaleViewportScale(unsigned int data) {
   return floatToF24(2.0f * f24ToFloat(data));
 }
 
+static inline unsigned int scaleViewportCenterK(unsigned int data, int pivot) {
+  return floatToF24(2.0f * f24ToFloat(data) - (float)pivot);
+}
+
 static inline unsigned int scaleViewportCenter(unsigned int data) {
-  return floatToF24(2.0f * f24ToFloat(data) - 2048.0f);
+  return scaleViewportCenterK(data, PIVOT);
 }
 
 /*
@@ -173,8 +200,9 @@ static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int 
  * list in the plugin); it only orders entries for eviction. *out receives
  * the word to store.
  */
-static inline int scaleScreenWordMax(PatchEntry *table, unsigned int clock, unsigned int addr,
-                                     unsigned int word, unsigned int max_y, unsigned int *out) {
+static inline int scaleScreenWordPivot(PatchEntry *table, unsigned int clock, unsigned int addr,
+                                       unsigned int word, unsigned int max_y, int pivot_y,
+                                       unsigned int *out) {
   unsigned int cmd = word >> 24;
   unsigned int data = word & 0xffffff;
   unsigned int new_data;
@@ -192,12 +220,16 @@ static inline int scaleScreenWordMax(PatchEntry *table, unsigned int clock, unsi
       new_data = scaleViewportScale(data);
       break;
     case GE_CMD_VIEWPORTXCENTER:
-    case GE_CMD_VIEWPORTYCENTER:
       new_data = scaleViewportCenter(data);
       break;
+    case GE_CMD_VIEWPORTYCENTER:
+      new_data = scaleViewportCenterK(data, pivot_y);
+      break;
     case GE_CMD_OFFSETX:
-    case GE_CMD_OFFSETY:
       new_data = scaleOffset16(data & 0xffff);
+      break;
+    case GE_CMD_OFFSETY:
+      new_data = scaleOffset16K(data & 0xffff, pivot_y);
       break;
     case GE_CMD_REGION1:
     case GE_CMD_SCISSOR1:
@@ -214,6 +246,11 @@ static inline int scaleScreenWordMax(PatchEntry *table, unsigned int clock, unsi
 
   *out = (cmd << 24) | (new_data & 0xffffff);
   return patchStore(table, addr, *out, word, clock) ? SCREEN_EVICTED : SCREEN_SCALED;
+}
+
+static inline int scaleScreenWordMax(PatchEntry *table, unsigned int clock, unsigned int addr,
+                                     unsigned int word, unsigned int max_y, unsigned int *out) {
+  return scaleScreenWordPivot(table, clock, addr, word, max_y, PIVOT, out);
 }
 
 static inline int scaleScreenWord(PatchEntry *table, unsigned int clock, unsigned int addr,
