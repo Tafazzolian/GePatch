@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev12"
+#define GEPATCH_DEV_VERSION "dev13"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -2423,12 +2423,47 @@ static void patchSyscall(const char *name, void *original, void *replacement) {
     log("hook MISSING %s (not patched)\n", name);
 }
 
+// dev13 reference boot (D-pad Left): nothing is patched, the game runs at
+// PSP resolution as on an L boot, and this thread writes its own env map
+// (real VRAM 0x041fe000, 64x64 565) to ms0:/ge_patch_envmap_ref.bin every
+// 10 s, to compare with the map experiment A draws.
+static int envRefThread(SceSize args, void *argp) {
+  u32 n = 0;
+  (void)args;
+  (void)argp;
+  for (;;) {
+    u32 i, sum = 0;
+    SceUID fd;
+    sceKernelDelayThread(10 * 1000 * 1000);
+    memcpy(dump_buf, (void *)(ENV_VRAM_ADDR | 0x40000000), ENV_BYTES);
+    for (i = 0; i < ENV_BYTES / 4; i++)
+      sum = sum * 31 + ((u32 *)dump_buf)[i];
+    fd = sceIoOpen("ms0:/ge_patch_envmap_ref.bin", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd >= 0) {
+      sceIoWrite(fd, dump_buf, ENV_BYTES);
+      sceIoClose(fd);
+    }
+    if (n++ < 60)
+      log("envref t=%u sum=%08x%s\n", (unsigned int)diagNow(), (unsigned int)sum,
+          fd >= 0 ? "" : " (write failed)");
+  }
+  return 0;
+}
+
 int module_start(SceSize args, void *argp) {
   SceCtrlData pad;
   diag_t0 = sceKernelGetSystemTimeLow();
   sceCtrlPeekBufferPositive(&pad, 1);
   if (pad.Buttons & PSP_CTRL_LTRIGGER) {
     log("GePatchDev %s: L held, disabled for this boot\n", GEPATCH_DEV_VERSION);
+    return 0;
+  }
+  if ((pad.Buttons & PSP_CTRL_LEFT) && sceKernelInitApitype() < 0x200) {
+    SceUID th = sceKernelCreateThread("ge_patch_envref", envRefThread, 0x70, 0x1000, 0, NULL);
+    log("GePatchDev %s: Left held, reference boot (nothing patched), env map dump %s\n",
+        GEPATCH_DEV_VERSION, th >= 0 ? "every 10 s" : "FAILED");
+    if (th >= 0)
+      sceKernelStartThread(th, 0, NULL);
     return 0;
   }
 
