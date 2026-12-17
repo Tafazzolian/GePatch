@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev14"
+#define GEPATCH_DEV_VERSION "dev15"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -202,6 +202,7 @@ static u32 game_fb_format = GE_FORMAT_565;
 static struct {
   u32 addr;
   u32 size;
+  u32 ignored; // dev15: last switch to it was an IGNORED target
 } fbreg[FBREG_MAX];
 static u32 fbreg_count;
 
@@ -224,6 +225,7 @@ static struct {
   u32 prims;      // PRIM/BEZIER/SPLINE seen
   u32 nop_fb;     // draws dropped: render target width not 512/960
   u32 nop_tex;    // draws dropped: texture is another render target
+  u32 nop_inh;    // dev15, of nop_tex: texture inherited across a target switch
   u32 through;    // through-mode (2D) PRIMs, vertices doubled in place
   u32 screen;     // viewport/offset/scissor/region words scaled
   u32 resent;     // ...left alone because the list was re-sent unchanged
@@ -1185,6 +1187,7 @@ typedef struct {
 
   u32 ignore_framebuf;
   u32 ignore_texture;
+  u32 ignore_inherited; // dev15: ignore_texture set by inhCheck
 
   u32 has_draws;
 
@@ -1716,37 +1719,275 @@ static void ordFlush(void) {
   }
 }
 
-// Every 10 s while the env map is in use, each 8 KB (64x64 565) map to a
-// file (tools/envmap.py makes pictures): the VRAM map, the RAM copy the
-// reflection reads (post) and the copy from before the env pass (pre).
-// All three are copied first, at a flip, so they come from about the same
-// frame; then written.
-static u32 env_snap[3][ENV_BYTES / 4];
+// ---- dev15: one-frame draw capture and the glow texture (STATUS Next 3) ----
+// Ridge Racers' glow/HUD ghost: which draws make the orange slab, the boxed
+// POSITION panel and the missing HUD. Once, at the first flip CAP_DELAY s
+// after the first draw to an IGNORED target, one frame is recorded: every
+// target switch and clear, every 2D draw, and every draw after the first
+// alpha/stencil-only clear (C2). 2D draws carry their vertex box before and
+// after this walk's scaling (in place, so "after" is what the GE draws).
+// Written at the next flip to CAP_PREFIX<game id>.txt, with the texture the
+// glow composite samples (GLOW_BYTES from its start) as GLOW_FILE. Log
+// only; nothing here feeds the drop rules. Replaces dev14's env map dumps.
+#define CAP_PREFIX "ms0:/ge_patch_frame_"
+#define GLOW_FILE "ms0:/ge_patch_glow.bin"
+#define GLOW_FILE_DOWN "ms0:/ge_patch_glow_down.bin"
+#define GLOW_BYTES 0x40000 // 256x256 8888, the composite's TEXSIZE
+#define CAP_DELAY 35
+#define CAP_WORDS 11
+#define CAP_MAX 740 // 32.5 KB
+enum { CK_KEPT, CK_DROP_FB, CK_DROP_TEX, CK_DROP_INH, CK_TARGET, CK_CLEAR };
+static u32 cap_buf[CAP_MAX][CAP_WORDS];
+static u32 cap_state, cap_n, cap_lost, cap_draws, cap_c2, cap_seen, cap_arm_t;
+static int cap_open = -1; // record whose box is read again after scaling
+static u32 cap_vaddr, cap_vtype, cap_lower, cap_upper;
+// Texture of the first draw (to a kept target) that samples the start of
+// an IGNORED target of the same list: Ridge Racers' glow composite.
+static u32 glow_tex, glow_last;
 
-static void envDumpMap(void) {
-  static const char *const name[3] = {
-    "ms0:/ge_patch_envmap.bin", "ms0:/ge_patch_envmap_ram.bin", "ms0:/ge_patch_envmap_pre.bin",
-  };
-  static const u32 addr[3] = { ENV_VRAM_ADDR, ENV_RAM_ADDR, ENV_PRE_ADDR };
-  static u32 last = 0;
-  u32 now = sceKernelGetSystemTimeLow();
-  SceUID fd;
-  int i, k1;
+// Dropped draws are never read by the walker: only touch RAM/VRAM.
+static int capAddrOk(u32 a) {
+  a &= 0x0fffffff;
+  return (a >= 0x08000000 && a < 0x0C000000) || (a >= 0x04000000 && a < 0x04200000);
+}
 
-  if (!env_ram || !envs.filled || (u32)(now - last) < 10000000U)
+static void capBox(u32 *bx, u32 *by) {
+  u8 vsize = 0, pos_off = 0, visit_off = 0;
+  int ps = possize[(cap_vtype & GE_VTYPE_POS_MASK) >> GE_VTYPE_POS_SHIFT] / 3;
+  int x0 = 32767, y0 = 32767, x1 = -32768, y1 = -32768;
+  u32 i;
+
+  getVertexInfo(cap_vtype, &vsize, &pos_off, &visit_off);
+  if (!capAddrOk(cap_vaddr) || !capAddrOk(cap_vaddr + (cap_lower + 512) * vsize))
+    vsize = 0;
+  for (i = cap_lower; vsize && i < cap_upper && i < cap_lower + 512; i++) {
+    u32 a = cap_vaddr + i * vsize + pos_off;
+    int x, y;
+    if (ps == 2) {
+      x = *(short *)a;
+      y = *(short *)(a + 2);
+    } else if (ps == 4) {
+      union { u32 i; float f; } u;
+      u.i = *(u32 *)a;
+      x = u.f > 32000.0f ? 32000 : u.f < -32000.0f ? -32000 : (int)u.f;
+      u.i = *(u32 *)(a + 4);
+      y = u.f > 32000.0f ? 32000 : u.f < -32000.0f ? -32000 : (int)u.f;
+    } else {
+      x = *(signed char *)a;
+      y = *(signed char *)(a + 1);
+    }
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  }
+  if (x0 > x1)
+    x0 = x1 = y0 = y1 = 0;
+  *bx = (x0 & 0xffff) | ((u32)x1 << 16);
+  *by = (y0 & 0xffff) | ((u32)y1 << 16);
+}
+
+static void capClose(void) {
+  capBox(&cap_buf[cap_open][9], &cap_buf[cap_open][10]);
+  cap_open = -1;
+}
+
+static void capMark(u32 kind, u32 a, u32 b) {
+  u32 *r;
+  if (cap_n >= CAP_MAX) {
+    cap_lost++;
     return;
-  last = now;
-  for (i = 0; i < 3; i++)
-    memcpy(env_snap[i], (void *)(addr[i] | 0x40000000), ENV_BYTES);
+  }
+  r = cap_buf[cap_n++];
+  memset(r, 0, CAP_WORDS * 4);
+  r[0] = kind | (cap_draws << 16);
+  r[1] = a;
+  r[2] = b;
+}
+
+// Called for every PRIM of the captured frame, before the drop check.
+static void capDraw(u32 data) {
+  u32 *r, kind, tme, through = (state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH;
+
+  cap_draws++;
+  if (!through && !cap_c2)
+    return;
+  if (cap_n >= CAP_MAX) {
+    cap_lost++;
+    return;
+  }
+  tme = ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1;
+  if (state.ignore_framebuf)
+    kind = CK_DROP_FB;
+  else if (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])
+    kind = state.ignore_inherited ? CK_DROP_INH : CK_DROP_TEX;
+  else
+    kind = CK_KEPT;
+  r = cap_buf[cap_n];
+  memset(r, 0, CAP_WORDS * 4);
+  r[0] = kind | (through << 3) | (((data >> 16) & 7) << 4) | (tme << 7) |
+         ((ge_shadow[GE_CMD_ALPHABLENDENABLE] & 1) << 8) | ((ge_shadow[GE_CMD_ALPHATESTENABLE] & 1) << 9) |
+         ((ge_shadow[GE_CMD_STENCILTESTENABLE] & 1) << 10) | ((ge_shadow[GE_CMD_ZTESTENABLE] & 1) << 11) |
+         ((ge_shadow[GE_CMD_ZWRITEDISABLE] & 1) << 12) | (cap_c2 << 13) | ((env_now & 1) << 14) |
+         ((ge_shadow[GE_CMD_LOGICOPENABLE] & 1) << 15) | (((cap_draws - 1) & 0xffff) << 16);
+  r[1] = (data & 0xffff) | ((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x7ff) << 16) |
+         ((ge_shadow[GE_CMD_TEXFORMAT] & 0xf) << 27) | (((ge_shadow[GE_CMD_TEXFUNC] >> 8) & 1) << 31);
+  r[2] = tme ? (((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_TEXADDR0] & 0xffffff)) : 0;
+  r[3] = (ge_shadow[GE_CMD_TEXSIZE0] & 0xf) | (((ge_shadow[GE_CMD_TEXSIZE0] >> 8) & 0xf) << 4) |
+         ((ge_shadow[GE_CMD_TEXFUNC] & 7) << 8) | (((ge_shadow[GE_CMD_TEXFUNC] >> 16) & 1) << 11) |
+         ((ge_shadow[GE_CMD_ALPHATEST] & 7) << 12) | (((ge_shadow[GE_CMD_ALPHATEST] >> 8) & 0xff) << 16) |
+         ((ge_shadow[GE_CMD_ZTEST] & 7) << 24) | ((ge_shadow[GE_CMD_STENCILTEST] & 7) << 27);
+  r[4] = (ge_shadow[GE_CMD_BLENDMODE] & 0xfff) | (((ge_shadow[GE_CMD_STENCILTEST] >> 8) & 0xff) << 12) |
+         ((ge_shadow[GE_CMD_STENCILOP] & 7) << 20) | (((ge_shadow[GE_CMD_STENCILOP] >> 8) & 7) << 23) |
+         (((ge_shadow[GE_CMD_STENCILOP] >> 16) & 7) << 26);
+  r[5] = (ge_shadow[GE_CMD_BLENDFIXEDA] & 0xffffff) | ((ge_shadow[GE_CMD_MASKALPHA] & 0xff) << 24);
+  r[6] = (ge_shadow[GE_CMD_BLENDFIXEDB] & 0xffffff) | ((ge_shadow[GE_CMD_MASKRGB] & 0xffffff) ? 1u << 24 : 0);
+  if (through) {
+    u16 lo = 0, up = data & 0xffff;
+    if ((state.vertex_type & GE_VTYPE_IDX_MASK) != GE_VTYPE_IDX_NONE) {
+      if (capAddrOk(state.index_addr) && capAddrOk(state.index_addr + (data & 0xffff) * 2)) {
+        GetIndexBounds((void *)state.index_addr, data & 0xffff, state.vertex_type, &lo, &up);
+        up += 1;
+      } else {
+        up = 0; // no box
+      }
+    }
+    cap_vaddr = state.vertex_addr;
+    cap_vtype = state.vertex_type;
+    cap_lower = lo;
+    cap_upper = up;
+    capBox(&r[7], &r[8]);
+    cap_open = cap_n;
+  }
+  cap_n++;
+}
+
+// At a switch to a kept target: does the current texture, set before the
+// switch, start an IGNORED target of this list? Then nothing at native res
+// ever drew it (the glow composite samples the blur passes' texture without
+// re-sending it, so the texture-word check never runs). Drops only with
+// D-pad Down; finds glow_tex in every boot.
+static void inhCheck(void) {
+  u32 tex = ((ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0x0f0000) << 8) | (ge_shadow[GE_CMD_TEXADDR0] & 0xffffff);
+  int f;
+
+  if (tex == state.framebuf)
+    return;
+  f = findFramebuf(tex);
+  if (f < 0 || fbreg[f].addr != tex || !fbreg[f].ignored)
+    return;
+  if (!glow_tex && tex >= FAKE_VRAM && tex + GLOW_BYTES <= FAKE_VRAM + 0x400000)
+    glow_tex = tex;
+  if (!env_ram)
+    return;
+  state.ignore_texture = 1;
+  state.ignore_inherited = 1;
+  if (firstSeen(&seen_fbtex, tex ^ 0x40000000))
+    log("texture %08x inherited across a target switch from an ignored target: its draws are dropped\n",
+        (unsigned int)tex);
+}
+
+static u32 glowSum(void) {
+  u32 i, sum = 0;
+  for (i = 0; i < GLOW_BYTES; i += 64)
+    sum = sum * 31 + *(volatile u32 *)((glow_tex | 0x40000000) + i);
+  return sum;
+}
+
+static void capWrite(void) {
+  static const char *const kn[4] = { "kept", "dfb ", "dtex", "dinh" };
+  char path[64];
+  u32 i, len = 0;
+  SceUID fd;
+  int k1;
+
+  // Down boots get their own files, so an A/B pair survives.
+  snprintf(path, sizeof(path), "%s%s%s.txt", CAP_PREFIX, game_id[0] ? game_id : "unknown",
+           env_ram ? "_down" : "");
   k1 = pspSdkSetK1(0);
-  for (i = 0; i < 3; i++) {
-    fd = sceIoOpen(name[i], PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    if (fd >= 0) {
-      sceIoWrite(fd, env_snap[i], ENV_BYTES);
-      sceIoClose(fd);
+  fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+  if (fd >= 0) {
+    len = snprintf(dump_buf, sizeof(dump_buf),
+                   "GePatchDev %s frame capture, game %s, t=%u, %s boot: %u draws in the frame, %u records, "
+                   "%u lost; glow tex %08x\n"
+                   "Records: target switches (T), clears (C flags: 1 colour 2 alpha/stencil 4 depth), every 2D "
+                   "draw, every draw after the first C2.\n"
+                   "<draw#> <kept|dfb drop: ignored target|dtex drop: target texture|dinh drop: inherited target "
+                   "texture> 2d/3d p<prim> n<verts> tex=<addr>/<bufw> f<fmt> <w>x<h> tf=<func>[a=rgba][x2] "
+                   "ab=<on> bm=<eq dst src> fa/fb=<fix> at=<on>:<func>/<ref> zt=<on>:<func> zw=<writes> "
+                   "st=<on>:<func>/<ref> op=<fail zfail zpass> am=<alpha mask> rgbm=<rgb mask set> lo=<logic op> "
+                   "[env] box=<x0,y0-x1,y1 before scaling> -> <after>\n",
+                   GEPATCH_DEV_VERSION, game_id[0] ? game_id : "?", (unsigned int)diagNow(),
+                   env_ram ? "Down (composite drop)" : "default", (unsigned int)cap_draws, (unsigned int)cap_n,
+                   (unsigned int)cap_lost, (unsigned int)glow_tex);
+    for (i = 0; i < cap_n; i++) {
+      u32 *r = cap_buf[i], k = r[0] & 7;
+      if (len > sizeof(dump_buf) - 400) {
+        sceIoWrite(fd, dump_buf, len);
+        len = 0;
+      }
+      if (k == CK_TARGET)
+        len += snprintf(dump_buf + len, sizeof(dump_buf) - len, "     T %06x/%u %s (after draw %u)\n",
+                        (unsigned int)r[1], (unsigned int)(r[2] & 0xffff),
+                        (r[2] >> 17) & 1 ? "env" : (r[2] >> 16) & 1 ? "IGNORED" : "drawn",
+                        (unsigned int)(r[0] >> 16));
+      else if (k == CK_CLEAR)
+        len += snprintf(dump_buf + len, sizeof(dump_buf) - len, "     C%x (after draw %u)\n",
+                        (unsigned int)r[1], (unsigned int)(r[0] >> 16));
+      else
+        len += snprintf(dump_buf + len, sizeof(dump_buf) - len,
+                        "%4u %s %s p%u n%u tex=%08x/%u f%u %ux%u tf=%u%s%s ab=%u bm=%03x fa=%06x fb=%06x "
+                        "at=%u:%u/%02x zt=%u:%u zw=%u st=%u:%u/%02x op=%u%u%u am=%02x rgbm=%u lo=%u%s "
+                        "box=%d,%d-%d,%d -> %d,%d-%d,%d\n",
+                        (unsigned int)(r[0] >> 16), kn[k], (r[0] >> 3) & 1 ? "2d" : "3d",
+                        (unsigned int)((r[0] >> 4) & 7), (unsigned int)(r[1] & 0xffff), (unsigned int)r[2],
+                        (unsigned int)((r[1] >> 16) & 0x7ff), (unsigned int)((r[1] >> 27) & 0xf),
+                        1u << (r[3] & 0xf), 1u << ((r[3] >> 4) & 0xf), (unsigned int)((r[3] >> 8) & 7),
+                        r[1] >> 31 ? " a=rgba" : "", (r[3] >> 11) & 1 ? " x2" : "",
+                        (unsigned int)((r[0] >> 8) & 1), (unsigned int)(r[4] & 0xfff),
+                        (unsigned int)(r[5] & 0xffffff), (unsigned int)(r[6] & 0xffffff),
+                        (unsigned int)((r[0] >> 9) & 1), (unsigned int)((r[3] >> 12) & 7),
+                        (unsigned int)((r[3] >> 16) & 0xff), (unsigned int)((r[0] >> 11) & 1),
+                        (unsigned int)((r[3] >> 24) & 7), (unsigned int)!((r[0] >> 12) & 1),
+                        (unsigned int)((r[0] >> 10) & 1), (unsigned int)((r[3] >> 27) & 7),
+                        (unsigned int)((r[4] >> 12) & 0xff), (unsigned int)((r[4] >> 20) & 7),
+                        (unsigned int)((r[4] >> 23) & 7), (unsigned int)((r[4] >> 26) & 7),
+                        (unsigned int)(r[5] >> 24), (unsigned int)((r[6] >> 24) & 1),
+                        (unsigned int)((r[0] >> 15) & 1), (r[0] >> 14) & 1 ? " env" : "",
+                        (short)(r[7] & 0xffff), (short)(r[8] & 0xffff), (short)(r[7] >> 16),
+                        (short)(r[8] >> 16), (short)(r[9] & 0xffff), (short)(r[10] & 0xffff),
+                        (short)(r[9] >> 16), (short)(r[10] >> 16));
+    }
+    sceIoWrite(fd, dump_buf, len);
+    sceIoClose(fd);
+  }
+  if (glow_tex) {
+    SceUID gfd = sceIoOpen(env_ram ? GLOW_FILE_DOWN : GLOW_FILE, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (gfd >= 0) {
+      sceIoWrite(gfd, (void *)(glow_tex | 0x40000000), GLOW_BYTES);
+      sceIoClose(gfd);
     }
   }
   pspSdkSetK1(k1);
+  log("capture t=%u draws=%u records=%u lost=%u -> %s%s; glow %08x%s\n", (unsigned int)diagNow(),
+      (unsigned int)cap_draws, (unsigned int)cap_n, (unsigned int)cap_lost, path,
+      fd >= 0 ? "" : " (write failed)", (unsigned int)glow_tex, !glow_tex ? " (none seen)" : env_ram ? " -> " GLOW_FILE_DOWN : " -> " GLOW_FILE);
+}
+
+// At every flip: arm, close and write the capture.
+static void capFlip(void) {
+  if (!diag_enabled)
+    return;
+  if (cap_state == 0 && cap_seen && (int)(diagNow() - cap_arm_t) >= 0) {
+    cap_state = 1;
+    cap_n = cap_lost = cap_draws = cap_c2 = 0;
+    cap_open = -1;
+  } else if (cap_state == 1) {
+    if (cap_open >= 0)
+      capClose();
+    cap_state = 2;
+    capWrite();
+  }
 }
 
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
@@ -1775,6 +2016,8 @@ void patchGeList(u32 *list, u32 *stall) {
     u32 cmd = op >> 24;
     u32 data = op & 0xffffff;
 
+    if (cap_open >= 0)
+      capClose();
     state.ge_cmd[cmd] = data;
     ge_shadow[cmd] = data;
     if (CAR_DIAG && cmd == GE_CMD_LOADCLUT)
@@ -1993,16 +2236,25 @@ void patchGeList(u32 *list, u32 *stall) {
         state.has_draws = 1;
         if (ord_state == 2)
           ord_draws++;
+        if (cap_state == 1)
+          capDraw(data);
 
         // Dragon Ball Z Tenkaichi Tag Team uses the same GE list again,
         // therefore NOPing it makes character invisible.
         stats.prims++;
 
         if (state.ignore_framebuf || (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
-          if (state.ignore_framebuf)
+          if (state.ignore_framebuf) {
             stats.nop_fb++;
-          else
+            if (!cap_seen) {
+              cap_seen = 1;
+              cap_arm_t = diagNow() + CAP_DELAY;
+            }
+          } else {
             stats.nop_tex++;
+            if (state.ignore_inherited)
+              stats.nop_inh++;
+          }
           diagDraw(state.ignore_framebuf ? DK_DROP_FB : DK_DROP_TEX);
           *list = 0;
           break;
@@ -2209,8 +2461,15 @@ exit_loop:
                 env ? "VRAM 041fe000 (env, psp res)" : state.ignore_framebuf ? "IGNORED" : "drawn");
 
           // The env target is real now: draws sampling it are kept.
-          if (!env)
-            insertFramebuf(state.framebuf, 0x400);
+          if (!env) {
+            int fi = insertFramebuf(state.framebuf, 0x400);
+            if (fi >= 0 && fbreg[fi].addr == state.framebuf)
+              fbreg[fi].ignored = state.ignore_framebuf;
+            if (!state.ignore_framebuf)
+              inhCheck();
+          }
+          if (cap_state == 1)
+            capMark(CK_TARGET, fbp, pitch | (state.ignore_framebuf << 16) | (env << 17));
           diagTarget(state.framebufptr, state.framebufwidth, state.framebufwidth_addr,
                      env ? TGT_RAM : state.ignore_framebuf ? TGT_IGNORED : 0);
 
@@ -2267,6 +2526,7 @@ exit_loop:
         }
 
         if (state.texbufptr[index] && state.texbufwidth[index]) {
+          state.ignore_inherited = 0;
           u32 texaddr = ((state.texbufwidth[index] & 0x0f0000) << 8) | (state.texbufptr[index] & 0xffffff);
           if (env_ram && texaddr == ENV_RAM_ADDR) {
             // dev14: the reflection samples the RAM copy where the game's
@@ -2334,8 +2594,14 @@ exit_loop:
       }
 
       case GE_CMD_CLEARMODE:
-        if (data & 1)
+        if (data & 1) {
           ordNote('C', (data >> 8) & 7, 0);
+          if (cap_state == 1) {
+            capMark(CK_CLEAR, (data >> 8) & 7, 0);
+            if (((data >> 8) & 7) == 2)
+              cap_c2 = 1;
+          }
+        }
         break;
 
       // Scale the game's own viewport, offset, scissor and region by 2
@@ -2482,16 +2748,23 @@ static void reportStats(void) {
   if ((u32)(now - last_report) < period)
     return;
 
-  log("stats t=%u %us lists=%u heads=%u stalls=%u prims=%u nopfb=%u noptex=%u 2d=%u "
+  log("stats t=%u %us lists=%u heads=%u stalls=%u prims=%u nopfb=%u noptex=%u inh=%u 2d=%u "
       "screen=%u resent=%u evict=%u copies=%u flips=%u ovf=%u video=%d\n",
       (unsigned int)diagNow(), (unsigned int)((now - last_report) / 1000000U),
       (unsigned int)stats.lists,
       (unsigned int)stats.heads, (unsigned int)stats.stalls, (unsigned int)stats.prims,
-      (unsigned int)stats.nop_fb, (unsigned int)stats.nop_tex, (unsigned int)stats.through,
+      (unsigned int)stats.nop_fb, (unsigned int)stats.nop_tex, (unsigned int)stats.nop_inh,
+      (unsigned int)stats.through,
       (unsigned int)stats.screen, (unsigned int)stats.resent, (unsigned int)stats.evict,
       (unsigned int)stats.copies, (unsigned int)stats.flips, (unsigned int)stats.overflow,
       video_active);
   envReport();
+  if (glow_tex) {
+    u32 g = glowSum();
+    log("glow t=%u tex=%08x sum=%08x%s\n", (unsigned int)diagNow(), (unsigned int)glow_tex,
+        (unsigned int)g, glow_last && g != glow_last ? "*" : "");
+    glow_last = g;
+  }
 
   memset(&stats, 0, sizeof(stats));
   last_report = now;
@@ -2511,7 +2784,7 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   stats.flips++;
   reportStats();
   diagDump();
-  envDumpMap();
+  capFlip();
   if (ord_state == 1) {
     ord_state = 2;
     ord_n = ord_draws = ord_flips = 0;
@@ -2695,7 +2968,7 @@ int module_start(SceSize args, void *argp) {
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540, copy to RAM" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down), rows 0-540, copy to RAM, composite drop" : "off");
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
