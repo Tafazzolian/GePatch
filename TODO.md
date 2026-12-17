@@ -1,21 +1,12 @@
-**dev15 crashed Adrenaline on its first boot (2026-12-17); dev14 is back on the Vita** (STATUS Next 3, "dev15 result"). The dev15 test plan below is on hold until a dev15b is approved and built.
+dev15b (sha256 45fbf17a…9e06) **installed 2026-12-17**, untested; dev14 (restored after dev15's crash, then replaced) is in `../vita-backup/2026-12-17-dev14/`. dev15 crashed Adrenaline on its first boot (STATUS Next 3, "dev15 result"); a full Vita restart fixed Adrenaline, and Ridge Racers ran as before on dev14 (owner, 2026-12-17).
 
-[owner] Recovery:
-1. Restart the Vita completely (hold Power → Restart, or Power Off and on). If your setup needs it, re-enable HENkaku first.
-2. Start Adrenaline. Does it reach the XMB?
-3. Launch Ridge Racers with no button held for about 30 s (dev14). Does it boot?
-4. If step 2 still fails after a restart, it is not GePatch (GePatch isn't loaded in the XMB). Tell the agent before changing anything (Adrenaline 8's install files were unchanged by the crash, checked 2026-12-17).
-[owner] Decide: build dev15b (STATUS Next 3 proposal)?
-
----
-
-[owner] How to test dev15 (STATUS Last change, Next 3):
+[owner] How to test dev15b (STATUS Last change, Next 3). First boot is the crash check: if Adrenaline crashes again (C1-2858-3), restart the Vita, open VitaShell's FTP and tell the agent, who puts dev14 back.
 1. Ridge Racers, normal launch (no button): one race. Photos at about 0'05"-0'10" and at about 0'30". Keep racing for at least 1 minute after the race starts (the one-frame capture runs once, about 35 s after the race scene begins).
 2. Ridge Racers, **D-pad Down** held at launch: the same race, photos at the same moments. If the composite is the cause, the orange slab and the boxed POSITION panel are gone here but not in step 1; the soft glow (bloom) goes too. The car stays painted as in dev14.
 3. LocoRoco and Killzone: a minute each with a normal launch and with D-pad Down. Anything worse than dev7 (missing graphics, slowdowns)? (Owner's rule: their good state must stay.)
-4. Send `ux0:pspemu/ge_patch_dev.txt`, `ge_patch_frame_UCES-00002.txt`, `ge_patch_frame_UCES-00002_down.txt`, `ge_patch_glow.bin`, `ge_patch_glow_down.bin`, `ge_patch_dev_rt_UCES-00002.txt` (all in `ux0:pspemu/`) and the photos.
+4. Leave VitaShell's FTP open and say so (the agent pulls `ge_patch_dev.txt`, `ge_patch_frame_UCES-00002[_down].txt`, `ge_patch_glow[_down].bin` from `ux0:pspemu/`), and send the photos. dev15b no longer writes `ge_patch_dev_rt_*.txt` (old copies on the Vita are stale).
 
-How to read it: log `capture t=… draws= records= lost=` (lost > 0: the frame had more than 740 recorded entries); `inh=` in the Down boot's stats lines should be about 1 per frame (≈1755 per 60 s) in races and 0 in LocoRoco/Killzone; `glow … sum=…*` means `0a088000` changes, i.e. something writes it. In the frame file, find the draws whose `box … -> …` covers the slab/box areas of the photos (native px; PSP px ×2), and which draws after `C2` use `st=1`, `ab=1` with dst-alpha factors (bm src/dst nibble 4/5 = DST_ALPHA) or `am`/`rgbm` masks (the missing HUD).
+How to read it: dev15b loaded (`GePatchDev dev15b loaded`) and `game id=` follows: the boot got past where dev15 died. Log `capture t=… draws= records= lost= skipped= special=` (lost > 0: more than 400 records; special = 64: the cap on main-scene 3D draws with stencil/dst-alpha/mask/logic op was hit, so that count is a floor); `inh=` in the Down boot's stats lines should be about 1 per frame (≈1755 per 60 s) in races and 0 in LocoRoco/Killzone; `glow … sum=…*` means `0a088000` changes, i.e. something writes it. In the frame file, find the draws whose `box … -> …` covers the slab/box areas of the photos (native px; PSP px ×2), and which draws after `C2` use `st=1`, `ab=1` with dst-alpha factors (bm src/dst nibble 4/5/8/9) or `am`/`rgbm` masks (the missing HUD). Main-scene 3D draws without those states are only counted (`skipped`), not listed.
 
 [owner] Optional: an L-boot (no plugins) photo of the player car's rear window at the same spot as `152959.jpg`, to check whether dev14's noisy reflection is just the native resolution.
 [owner] Still open: does the default boot feel laggy in races? (Log: same ~29.8 fps in every build.)

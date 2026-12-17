@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev15"
+#define GEPATCH_DEV_VERSION "dev15b"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -248,6 +248,10 @@ static struct {
 #define RT_LOG_PREFIX "ms0:/ge_patch_dev_rt_"
 
 static int diag_enabled = 1; // off with SQUARE: no recording, no dump file
+// dev8 render-target tables (rt_seen, fbmap, diag) and their dump file:
+// compiled out since dev15b to cut the module's memory (dev15 crashed at
+// boot, STATUS Next 3; the frame capture supersedes them). 1 brings them back.
+#define RT_DIAG 0
 static char game_id[11];
 static u32 diag_t0;
 
@@ -328,7 +332,7 @@ static void diagTarget(u32 fbp, u32 fbw, u32 *fbw_addr, int tflags) {
   u32 fmt = game_fb_format;
   u32 flags = tflags;
 
-  if (!diag_enabled)
+  if (!RT_DIAG || !diag_enabled)
     return;
 
   if (fbmap[slot].addr == (u32)fbw_addr && fbmap[slot].written == fbw) {
@@ -447,7 +451,7 @@ static void diagDraw(int kind) {
   u32 tme, tex = 0, bufw = 0, tfmt = 0, tmode = 0, delta = 0, i;
   int r = -1;
 
-  if (!diag_enabled)
+  if (!RT_DIAG || !diag_enabled)
     return;
 
   if (CAR_DIAG && kind == DK_KEPT && !(ge_shadow[GE_CMD_VERTEXTYPE] & GE_VTYPE_THROUGH_MASK))
@@ -941,7 +945,7 @@ static void diagDump(void) {
   u32 now = sceKernelGetSystemTimeLow(), i;
   int k1;
 
-  if (!diag_enabled || !diag_dirty || (u32)(now - last_dump) < 10000000U)
+  if (!RT_DIAG || !diag_enabled || !diag_dirty || (u32)(now - last_dump) < 10000000U)
     return;
   last_dump = now;
   diag_dirty = 0;
@@ -1724,7 +1728,11 @@ static void ordFlush(void) {
 // POSITION panel and the missing HUD. Once, at the first flip CAP_DELAY s
 // after the first draw to an IGNORED target, one frame is recorded: every
 // target switch and clear, every 2D draw, and every draw after the first
-// alpha/stencil-only clear (C2). 2D draws carry their vertex box before and
+// alpha/stencil-only clear (C2), except (dev15b, to save memory) kept 3D
+// draws before the first switch to an IGNORED target after C2 (the main
+// scene): of those only the ones using stencil, a dst-alpha blend factor,
+// a colour/alpha mask or a logic op, at most CAP_SPECIAL_MAX (the rest are
+// counted as skipped). 2D draws carry their vertex box before and
 // after this walk's scaling (in place, so "after" is what the GE draws).
 // Written at the next flip to CAP_PREFIX<game id>.txt, with the texture the
 // glow composite samples (GLOW_BYTES from its start) as GLOW_FILE. Log
@@ -1735,10 +1743,12 @@ static void ordFlush(void) {
 #define GLOW_BYTES 0x40000 // 256x256 8888, the composite's TEXSIZE
 #define CAP_DELAY 35
 #define CAP_WORDS 11
-#define CAP_MAX 740 // 32.5 KB
+#define CAP_MAX 400 // 17.6 KB (dev15: 740)
+#define CAP_SPECIAL_MAX 64
 enum { CK_KEPT, CK_DROP_FB, CK_DROP_TEX, CK_DROP_INH, CK_TARGET, CK_CLEAR };
 static u32 cap_buf[CAP_MAX][CAP_WORDS];
 static u32 cap_state, cap_n, cap_lost, cap_draws, cap_c2, cap_seen, cap_arm_t;
+static u32 cap_post, cap_special, cap_skipped; // dev15b filter, see above
 static int cap_open = -1; // record whose box is read again after scaling
 static u32 cap_vaddr, cap_vtype, cap_lower, cap_upper;
 // Texture of the first draw (to a kept target) that samples the start of
@@ -1823,6 +1833,19 @@ static void capDraw(u32 data) {
     kind = state.ignore_inherited ? CK_DROP_INH : CK_DROP_TEX;
   else
     kind = CK_KEPT;
+  if (!through && !cap_post && kind == CK_KEPT) {
+    u32 bm = ge_shadow[GE_CMD_BLENDMODE], sf = bm & 0xf, df = (bm >> 4) & 0xf;
+    // Blend factors 4/5/8/9 read destination alpha (src and dst alike).
+    int dsta = (ge_shadow[GE_CMD_ALPHABLENDENABLE] & 1) &&
+               (sf == 4 || sf == 5 || sf == 8 || sf == 9 || df == 4 || df == 5 || df == 8 || df == 9);
+    if (!(dsta || (ge_shadow[GE_CMD_STENCILTESTENABLE] & 1) || (ge_shadow[GE_CMD_LOGICOPENABLE] & 1) ||
+          (ge_shadow[GE_CMD_MASKALPHA] & 0xff) || (ge_shadow[GE_CMD_MASKRGB] & 0xffffff)) ||
+        cap_special >= CAP_SPECIAL_MAX) {
+      cap_skipped++;
+      return;
+    }
+    cap_special++;
+  }
   r = cap_buf[cap_n];
   memset(r, 0, CAP_WORDS * 4);
   r[0] = kind | (through << 3) | (((data >> 16) & 7) << 4) | (tme << 7) |
@@ -1909,9 +1932,10 @@ static void capWrite(void) {
   if (fd >= 0) {
     len = snprintf(dump_buf, sizeof(dump_buf),
                    "GePatchDev %s frame capture, game %s, t=%u, %s boot: %u draws in the frame, %u records, "
-                   "%u lost; glow tex %08x\n"
+                   "%u lost, %u scene 3D draws skipped (%u special kept); glow tex %08x\n"
                    "Records: target switches (T), clears (C flags: 1 colour 2 alpha/stencil 4 depth), every 2D "
-                   "draw, every draw after the first C2.\n"
+                   "draw, every draw after the first C2 except main-scene 3D draws (kept, before the first switch "
+                   "to an IGNORED target after C2) without stencil, dst-alpha blend, masks or logic op.\n"
                    "<draw#> <kept|dfb drop: ignored target|dtex drop: target texture|dinh drop: inherited target "
                    "texture> 2d/3d p<prim> n<verts> tex=<addr>/<bufw> f<fmt> <w>x<h> tf=<func>[a=rgba][x2] "
                    "ab=<on> bm=<eq dst src> fa/fb=<fix> at=<on>:<func>/<ref> zt=<on>:<func> zw=<writes> "
@@ -1919,7 +1943,8 @@ static void capWrite(void) {
                    "[env] box=<x0,y0-x1,y1 before scaling> -> <after>\n",
                    GEPATCH_DEV_VERSION, game_id[0] ? game_id : "?", (unsigned int)diagNow(),
                    env_ram ? "Down (composite drop)" : "default", (unsigned int)cap_draws, (unsigned int)cap_n,
-                   (unsigned int)cap_lost, (unsigned int)glow_tex);
+                   (unsigned int)cap_lost, (unsigned int)cap_skipped, (unsigned int)cap_special,
+                   (unsigned int)glow_tex);
     for (i = 0; i < cap_n; i++) {
       u32 *r = cap_buf[i], k = r[0] & 7;
       if (len > sizeof(dump_buf) - 400) {
@@ -1969,8 +1994,9 @@ static void capWrite(void) {
     }
   }
   pspSdkSetK1(k1);
-  log("capture t=%u draws=%u records=%u lost=%u -> %s%s; glow %08x%s\n", (unsigned int)diagNow(),
-      (unsigned int)cap_draws, (unsigned int)cap_n, (unsigned int)cap_lost, path,
+  log("capture t=%u draws=%u records=%u lost=%u skipped=%u special=%u -> %s%s; glow %08x%s\n",
+      (unsigned int)diagNow(), (unsigned int)cap_draws, (unsigned int)cap_n, (unsigned int)cap_lost,
+      (unsigned int)cap_skipped, (unsigned int)cap_special, path,
       fd >= 0 ? "" : " (write failed)", (unsigned int)glow_tex, !glow_tex ? " (none seen)" : env_ram ? " -> " GLOW_FILE_DOWN : " -> " GLOW_FILE);
 }
 
@@ -1980,7 +2006,7 @@ static void capFlip(void) {
     return;
   if (cap_state == 0 && cap_seen && (int)(diagNow() - cap_arm_t) >= 0) {
     cap_state = 1;
-    cap_n = cap_lost = cap_draws = cap_c2 = 0;
+    cap_n = cap_lost = cap_draws = cap_c2 = cap_post = cap_special = cap_skipped = 0;
     cap_open = -1;
   } else if (cap_state == 1) {
     if (cap_open >= 0)
@@ -2468,8 +2494,11 @@ exit_loop:
             if (!state.ignore_framebuf)
               inhCheck();
           }
-          if (cap_state == 1)
+          if (cap_state == 1) {
             capMark(CK_TARGET, fbp, pitch | (state.ignore_framebuf << 16) | (env << 17));
+            if (cap_c2 && state.ignore_framebuf)
+              cap_post = 1;
+          }
           diagTarget(state.framebufptr, state.framebufwidth, state.framebufwidth_addr,
                      env ? TGT_RAM : state.ignore_framebuf ? TGT_IGNORED : 0);
 
