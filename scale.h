@@ -58,6 +58,8 @@ static inline unsigned int floatToF24(float f) {
  * must use the same K.
  */
 #define PIVOT_Y_DOWN 3048
+/* dev19 (A2, Down+Left): room 162 PSP px above the screen, 1614 below. */
+#define PIVOT_Y_DOWNLEFT 3500
 
 static inline int offsetIsUnusualK(unsigned int offset16, int dim, int pivot) {
   int scaled = 2 * (int)offset16 - pivot * 16;

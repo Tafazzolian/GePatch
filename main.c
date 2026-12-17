@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev18"
+#define GEPATCH_DEV_VERSION "dev19"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -43,7 +43,7 @@ PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
 // Every line opens, appends and closes the file, so lines are capped per
 // session to keep memory-card writes out of most frames.
 #define LOG_PATH "ms0:/ge_patch_dev.txt"
-#define LOG_MAX_LINES 400
+#define LOG_MAX_LINES 600 // dev19: 5-s stats for 3 minutes
 
 static int log_lines_left = LOG_MAX_LINES;
 
@@ -168,6 +168,7 @@ static u32 max_row = HEIGHT - 1;
 // the native screen sits higher in the 4096-px drawing space, more room
 // below it (guard-band theory for Ridge Racers' orange slab).
 static int pivot_y = PIVOT;
+static int down_variant = 0; // dev19: 1 Down+Left (pivot 3500), 2 Down+Right (cpu 333), 3 cpu call skipped
 
 // dev17: D-pad Right = dry walk, the frame-rate split (STATUS Next 3). The
 // GE hooks walk every list with the default rules, but nothing is written
@@ -269,7 +270,34 @@ static struct {
   u32 vbl_calls;
   u32 sync_us;    // ...time in sceGeDrawSync/sceGeListSync
   u32 sync_calls;
+  u32 words;      // dev19 (D1): list words walked
+  u32 mtx_words;  // ...of them matrix data (bone/world/view/proj/tgen)
+  u32 tex_words;  // ...texture address/width words (render-target checks)
+  u32 t2d_us;     // ...time in 2D (through-mode) draws: guard, doubling
+  u32 scr_us;     // ...time in screen words (viewport/offset/region/scissor)
 } stats;
+
+// dev19 (D1): a timed walker section stays open until the next list word
+// (or the end of the walk), so a section needs no code at each of its exits.
+// Statics, not locals: the walker's stack frame stays as it was.
+static u32 sec_t0;
+static int sec_kind; // 0 none, 1 2D draw, 2 screen word
+
+static __attribute__((noinline)) void secClose(void) {
+  u32 dt = sceKernelGetSystemTimeLow() - sec_t0;
+  if (sec_kind == 1)
+    stats.t2d_us += dt;
+  else
+    stats.scr_us += dt;
+  sec_kind = 0;
+}
+
+static __attribute__((noinline)) void secOpen(int kind) {
+  sec_kind = kind;
+  sec_t0 = sceKernelGetSystemTimeLow();
+}
+
+
 static u32 walk_frame_us; // walker + flush time since the last flip
 
 // ---- dev8: render-target diagnostics (log only, no behaviour change) ----
@@ -298,6 +326,37 @@ static u32 ge_shadow[256];
 
 static u32 diagNow(void) {
   return (sceKernelGetSystemTimeLow() - diag_t0) / 1000000U;
+}
+
+// dev19 (D2): depth-clip flag, projection z/w columns, viewport Z and depth
+// range of every kept 3D draw, logged once per distinct set. Says whether
+// near-road triangles could be clipped at the near plane instead of dropped
+// (STATUS Next 3, "dev19 options" G2). Matrix layout as PPSSPP reads it:
+// z = x*m[2] + y*m[6] + z*m[10] + m[14], w = ... m[3], m[7], m[11], m[15].
+static u32 proj_m[16];
+static u32 proj_i;
+static u32 depth_last_sig;
+static SeenSet seen_depth;
+
+static __attribute__((noinline)) void depthLog(void) {
+  log("depth t=%u fb=%06x clip=%x proj z=%06x,%06x w=%06x,%06x vpz=%06x/%06x z=%04x-%04x\n",
+      (unsigned int)diagNow(), (unsigned int)ge_shadow[GE_CMD_FRAMEBUFPTR],
+      (unsigned int)ge_shadow[GE_CMD_DEPTHCLAMPENABLE], (unsigned int)proj_m[10], (unsigned int)proj_m[14],
+      (unsigned int)proj_m[11], (unsigned int)proj_m[15], (unsigned int)ge_shadow[GE_CMD_VIEWPORTZSCALE],
+      (unsigned int)ge_shadow[GE_CMD_VIEWPORTZCENTER], (unsigned int)ge_shadow[GE_CMD_MINZ],
+      (unsigned int)ge_shadow[GE_CMD_MAXZ]);
+}
+
+static __attribute__((noinline)) void depthNote(void) {
+  u32 sig = (ge_shadow[GE_CMD_DEPTHCLAMPENABLE] * 0x9E3779B1u) ^ proj_m[10] ^ (proj_m[14] << 3) ^
+            (proj_m[11] << 7) ^ (proj_m[15] << 11) ^ (ge_shadow[GE_CMD_VIEWPORTZSCALE] << 13) ^
+            (ge_shadow[GE_CMD_VIEWPORTZCENTER] << 17) ^ (ge_shadow[GE_CMD_MINZ] << 19) ^
+            (ge_shadow[GE_CMD_MAXZ] << 23) ^ (ge_shadow[GE_CMD_FRAMEBUFPTR] << 5);
+  if (sig == depth_last_sig)
+    return;
+  depth_last_sig = sig;
+  if (firstSeen(&seen_depth, sig))
+    depthLog();
 }
 
 // Original framebuffer words per FRAMEBUFWIDTH word address. A re-sent list
@@ -2104,6 +2163,10 @@ void patchGeList(u32 *list, u32 *stall) {
 
     u32 *current = list;
     u32 op = *list;
+
+    if (sec_kind)
+      secClose();
+    stats.words++;
     u32 cmd = op >> 24;
     u32 data = op & 0xffffff;
 
@@ -2141,6 +2204,22 @@ void patchGeList(u32 *list, u32 *stall) {
         // if (*(list+16) >> 24 == GE_CMD_PROJMATRIXDATA)
           // list += 16;
         // break;
+
+      // dev19 (D1/D2): matrix words counted; the projection kept for D2.
+      case GE_CMD_PROJMATRIXNUMBER:
+        proj_i = data & 15;
+        break;
+      case GE_CMD_PROJMATRIXDATA:
+        proj_m[proj_i & 15] = data;
+        proj_i++;
+        stats.mtx_words++;
+        break;
+      case GE_CMD_BONEMATRIXDATA:
+      case GE_CMD_WORLDMATRIXDATA:
+      case GE_CMD_VIEWMATRIXDATA:
+      case GE_CMD_TGENMATRIXDATA:
+        stats.mtx_words++;
+        break;
 
       // Handle control flow commands
 
@@ -2364,8 +2443,13 @@ void patchGeList(u32 *list, u32 *stall) {
         if (data & 0xffff)
           native_frame_ready = 1;
 
+        if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) != GE_VTYPE_THROUGH)
+          depthNote();
+
         if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH) {
           u16 count = data & 0xffff;
+
+          secOpen(1);
 
           stats.through++;
 
@@ -2656,6 +2740,7 @@ exit_loop:
       case GE_CMD_TEXBUFWIDTH7:
       {
         int index;
+        stats.tex_words++;
         if (cmd >= GE_CMD_TEXADDR0 && cmd <= GE_CMD_TEXADDR7) {
           index = cmd - GE_CMD_TEXADDR0;
           state.texbufptr[index] = op;
@@ -2756,6 +2841,7 @@ exit_loop:
       case GE_CMD_REGION2:
       case GE_CMD_SCISSOR1:
       case GE_CMD_SCISSOR2:
+        secOpen(2);
         patchScreenCommand(list, cmd, data);
         break;
 
@@ -2768,6 +2854,8 @@ exit_loop:
   }
 
 finish:
+  if (sec_kind)
+    secClose();
   {
     u32 t1 = sceKernelGetSystemTimeLow(), t2;
     sceKernelDcacheWritebackInvalidateAll();
@@ -2898,11 +2986,16 @@ static __attribute__((noinline)) void reportDev16(void) {
 
 // dev17 (S1): the walker's own time on every boot that walks lists; per
 // flip = what it adds to each frame on the game's thread (GPU time unseen).
+// dev19 (D1): per flip, words walked (matrix and texture words among them)
+// and the time of the 2D-draw and screen-word sections (timer reads included).
 static __attribute__((noinline)) void reportWalk(void) {
   u32 f = stats.flips ? stats.flips : 1;
-  log("walk t=%u walks=%u walker=%uus flush=%uus; per flip %u+%u us, max %u us\n", (unsigned int)diagNow(),
+  log("walk t=%u walks=%u walker=%uus flush=%uus; per flip %u+%u us, max %u us; words %u mtx %u tex %u 2d %uus scr %uus\n",
+      (unsigned int)diagNow(),
       (unsigned int)stats.walks, (unsigned int)stats.walk_us, (unsigned int)stats.flush_us,
-      (unsigned int)(stats.walk_us / f), (unsigned int)(stats.flush_us / f), (unsigned int)stats.walk_max);
+      (unsigned int)(stats.walk_us / f), (unsigned int)(stats.flush_us / f), (unsigned int)stats.walk_max,
+      (unsigned int)(stats.words / f), (unsigned int)(stats.mtx_words / f), (unsigned int)(stats.tex_words / f),
+      (unsigned int)(stats.t2d_us / f), (unsigned int)(stats.scr_us / f));
 }
 
 // dev18 (S2): per flip, how long the game waits for vblank and for the GE.
@@ -2910,10 +3003,11 @@ static __attribute__((noinline)) void reportWalk(void) {
 // says which (every boot, Left included).
 static __attribute__((noinline)) void reportWait(void) {
   u32 f = stats.flips ? stats.flips : 1;
-  log("wait t=%u vblank=%uus/%u gesync=%uus/%u; per flip %u+%u us\n", (unsigned int)diagNow(),
+  // dev19: the emulated PSP's CPU clock (the game may set it after boot).
+  log("wait t=%u vblank=%uus/%u gesync=%uus/%u; per flip %u+%u us; cpu %u MHz\n", (unsigned int)diagNow(),
       (unsigned int)stats.vbl_us, (unsigned int)stats.vbl_calls,
       (unsigned int)stats.sync_us, (unsigned int)stats.sync_calls,
-      (unsigned int)(stats.vbl_us / f), (unsigned int)(stats.sync_us / f));
+      (unsigned int)(stats.vbl_us / f), (unsigned int)(stats.sync_us / f), (unsigned int)sctrlHENGetSpeed());
 }
 
 static void walkFlip(void) {
@@ -2922,12 +3016,13 @@ static void walkFlip(void) {
   walk_frame_us = 0;
 }
 
-// One "stats" line every 5 s for the first minute, then every 60 s.
+// One "stats" line every 5 s for the first 3 minutes (dev19; 1 minute
+// before), then every 60 s.
 static __attribute__((noinline)) void reportStats(void) {
   static u32 last_report = 0;
   static int reports = 0;
   u32 now = sceKernelGetSystemTimeLow();
-  u32 period = reports < 12 ? 5000000U : 60000000U;
+  u32 period = reports < 36 ? 5000000U : 60000000U;
 
   if (last_report == 0) {
     last_report = now;
@@ -3158,7 +3253,8 @@ int module_start(SceSize args, void *argp) {
     log("GePatchDev %s: L held, disabled for this boot\n", GEPATCH_DEV_VERSION);
     return 0;
   }
-  if ((pad.Buttons & PSP_CTRL_LEFT) && sceKernelInitApitype() < 0x200) {
+  // dev19: Down+Left and Down+Right (D-pad diagonals) are Down variants.
+  if ((pad.Buttons & PSP_CTRL_LEFT) && !(pad.Buttons & PSP_CTRL_DOWN) && sceKernelInitApitype() < 0x200) {
     _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
     log("GePatchDev %s: Left held, reference boot (nothing patched, PSP res), flips counted%s\n",
         GEPATCH_DEV_VERSION, _sceDisplaySetFrameBuf ? "" : " (hook MISSING)");
@@ -3172,7 +3268,7 @@ int module_start(SceSize args, void *argp) {
   // dev17: D-pad Right = dry walk (see dry_walk): list hooks and the flip
   // counter only. No VRAM hooks (the game keeps real VRAM: PSP res), no
   // movie hooks, no frame copy.
-  if ((pad.Buttons & PSP_CTRL_RIGHT) && sceKernelInitApitype() < 0x200) {
+  if ((pad.Buttons & PSP_CTRL_RIGHT) && !(pad.Buttons & PSP_CTRL_DOWN) && sceKernelInitApitype() < 0x200) {
     dry_walk = 1;
     log("GePatchDev %s: Right held, dry walk (default rules, nothing written or copied, PSP res), flips counted\n",
         GEPATCH_DEV_VERSION);
@@ -3212,6 +3308,19 @@ int module_start(SceSize args, void *argp) {
     env_ram = 1;
     max_row = ENV_MAX_Y;
     pivot_y = PIVOT_Y_DOWN;
+    // dev19 (A2): Down+Left = Y pivot 3500 (162 PSP px above, 1614 below).
+    if (pad.Buttons & PSP_CTRL_LEFT) {
+      pivot_y = PIVOT_Y_DOWNLEFT;
+      down_variant = 1;
+    }
+    // dev19: Down+Right = emulated CPU 333 MHz, bus 166, for this boot
+    // (Adrenaline 8's own call; it also stubs the game's clock calls).
+    // sctrlHENSetSpeed doesn't check that scePower is there: check first.
+    else if (pad.Buttons & PSP_CTRL_RIGHT) {
+      down_variant = sceKernelFindModuleByName("scePower_Service") ? 2 : 3;
+      if (down_variant == 2)
+        sctrlHENSetSpeed(333, 166);
+    }
     memset((void *)((DISPLAY_BUFFER | 0x40000000) + (ENV_MAX_Y + 1) * PITCH * 2), 0,
            (HEIGHT - ENV_MAX_Y - 1) * PITCH * 2);
   }
@@ -3219,7 +3328,12 @@ int module_start(SceSize args, void *argp) {
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
       upstream_screen ? "upstream(up)" : "scaled",
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
-      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, y pivot 3048, 1 copy per frame" : "off");
+      (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, 1 copy per frame" : "off");
+  if (env_ram)
+    log("down variant: y pivot %d%s, cpu %u MHz at boot\n", pivot_y,
+        down_variant == 1 ? " (down+left)" : down_variant == 2 ? ", cpu 333/166 set (down+right)"
+        : down_variant == 3 ? ", cpu NOT set: scePower_Service missing (down+right)" : "",
+        (unsigned int)sctrlHENGetSpeed());
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
