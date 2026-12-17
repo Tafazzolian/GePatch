@@ -1,4 +1,4 @@
-**dev15c built 2026-12-17 (sha256 ad2da754…1bac), not installed.** dev14 is on the Vita (restored after dev15b crashed like dev15; STATUS Next 3 "dev15b result"). [owner] Decide: install dev15c (kernel-stack fix)? Install = upload `ge_patch_dev.prx` to `ux0:pspemu/seplugins/` over FTP and read it back (dev14 backup exists).
+**dev15c (sha256 ad2da754…1bac) installed 2026-12-17, untested** (owner's go; read back from the Vita). It replaced dev14 (backup `../vita-backup/2026-12-17-dev14/`), restored after dev15b crashed like dev15 (STATUS Next 3 "dev15b result").
 
 [owner] How to test dev15c (STATUS Last change, Next 3). First boot is the crash check: if Adrenaline crashes again (C1-2858-3), restart the Vita, open VitaShell's FTP and tell the agent, who puts dev14 back.
 1. Ridge Racers, normal launch (no button): one race. Photos at about 0'05"-0'10" and at about 0'30". Keep racing for at least 1 minute after the race starts (the one-frame capture runs once, about 35 s after the race scene begins).

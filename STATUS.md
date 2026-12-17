@@ -2,9 +2,9 @@
 
 **Goal:** more PSP games at 960x544 in Adrenaline on the owner's Vita, by improving GePatch v0.2. Test games: Ridge Racers (UCES-00002), Killzone: Liberation (UCUS-98646, the .cso), LocoRoco (UCES-00304, a control game that worked on upstream).
 
-**Stage:** **dev15c built 2026-12-17, not installed, waiting for the owner's go** (sha256 ad2da754…1bac, bss 96.3 KB). dev15 and dev15b both crashed Adrenaline at Ridge Racers' first flip (two strikes; Next 3 "dev15/dev15b result"); dev15c fixes the likely cause (kernel stack, ~80%). **dev14 is on the Vita** again (restored 2026-12-17, read back; backup `../vita-backup/2026-12-17-dev14/`, sha256 fa086176…43be4). dev15 = A/B test of the glow composite (Next 3) plus a one-frame draw capture. Known-good build for all three games: dev7, git tag `good-dev7` (prx in `../vita-backup/2026-12-16-dev7/`). How to test: TODO.md.
+**Stage:** **dev15c installed 2026-12-17 (owner's go), untested** (sha256 ad2da754…1bac, bss 96.3 KB, read back from the Vita). dev15 and dev15b both crashed Adrenaline at Ridge Racers' first flip (two strikes; Next 3 "dev15/dev15b result"); dev15c fixes the likely cause (kernel stack, ~80%). dev14 (replaced by dev15c; backup `../vita-backup/2026-12-17-dev14/`, sha256 fa086176…43be4). dev15 = A/B test of the glow composite (Next 3) plus a one-frame draw capture. Known-good build for all three games: dev7, git tag `good-dev7` (prx in `../vita-backup/2026-12-16-dev7/`). How to test: TODO.md.
 
-**Last change (2026-12-17, dev15c, not installed):** dev15b plus a smaller kernel-stack footprint.
+**Last change (2026-12-17, dev15c, installed):** dev15b plus a smaller kernel-stack footprint.
 - `log()` formats into one shared static buffer (`log_msg[200]`) instead of a 200-byte `msg` on the caller's stack; `diagDump`, `ordFlush`, `capWrite`, `logGameInfo`, `reportStats` are `noinline`. Frames (`tools/stackframes.sh`): flip hook 696 → 40 bytes, deepest flip-hook chain hook+`capWrite` 392, GE path `sceGeListEnQueuePatched`+`patchGeList` 640 → 248. Cost: two threads logging at the same moment can garble a line.
 - Otherwise dev15b (same capture filter and size, rt tables off), so the memory side is unchanged.
 
@@ -150,4 +150,4 @@
 - Known gap: a game that copies an already-patched list to a new address gets it scaled twice.
 - Later steps: copy the frame only at sceDisplaySetFrameBuf when the game flips regularly; copy through-mode vertices instead of the in-place marker (fails for 10/20-byte layouts).
 
-**Updated:** 2026-12-17 (dev15/dev15b crashed at the first flip, cause likely the kernel stack; dev15c built with small hook frames, not installed; dev14 on the Vita; next: owner's go to install dev15c, then test per TODO.md)
+**Updated:** 2026-12-17 (dev15/dev15b crashed at the first flip, cause likely the kernel stack; dev15c (small hook frames) installed, untested; next: owner tests per TODO.md)
