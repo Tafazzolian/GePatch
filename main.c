@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev21"
+#define GEPATCH_DEV_VERSION "dev22"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -168,11 +168,20 @@ static u32 max_row = HEIGHT - 1;
 // the native screen sits higher in the 4096-px drawing space, more room
 // below it (guard-band theory for Ridge Racers' orange slab).
 static int pivot_y = PIVOT;
-static int down_variant = 0; // 1 Down+Left (near push)
+static int down_variant = 0; // dev22: 2 Down+Right (N3b, real nitro filter)
 static int rr_default = 0;   // dev21 (R1b): Ridge Racers (UCES-00002) got the Down set without a button
 static int rr_pending = 0;   // ...decided at the first list (disc0 isn't readable in module_start)
-static int near_push = 0;    // dev20 (G2a), dev21 (G2c): projection near plane NEAR_PUSH times farther
-#define NEAR_PUSH 10.0f      // dev21 (G2c); dev20's 3 had no visible effect
+// dev22 (N3a/N3b, Down set): Ridge Racers' nitro filter is 8 full-screen 2D
+// passes that sample the other display buffer (the previous frame). At native
+// res that buffer is stale fake VRAM, so N3a drops the passes; N3b (Down+Right)
+// fills the buffer with a 2:1 downscale of the previous native frame (the
+// display copy) and keeps them. STATUS Next 3 "dev21 result".
+static int disp_fill = 0;                 // N3b on
+static u32 disp_addr[2];                  // the last two distinct buffers flipped
+static u32 flip_serial;                   // flips since boot
+static int copy_qid = -1;                 // queue id of the last frame copy
+static u32 fill_serial = 0xffffffff, fill_addr; // the last fill: flip, buffer
+static u32 filled[2];                     // buffers filled at least once
 
 // dev17: D-pad Right = dry walk, the frame-rate split (STATUS Next 3). The
 // GE hooks walk every list with the default rules, but nothing is written
@@ -270,6 +279,11 @@ static struct {
   u32 flush_us;   // ...time in its cache flush after each walk
   u32 walk_max;   // ...largest walker + flush time between two flips
   u32 copy_skips; // dev18 (B1, Down): EnQueue copies skipped, nothing drawn since the last copy
+  u32 nop_disp;   // dev22 (N3a): previous-frame passes dropped
+  u32 fills;      // dev22 (N3b): display buffers filled from the native frame
+  u32 fill_us;    // ...time spent filling
+  u32 fill_max;   // ...longest fill
+  u32 fill_waits; // ...fills skipped: the frame copy was still queued
   u32 vbl_us;     // dev18 (S2): time in sceDisplayWaitVblank*
   u32 vbl_calls;
   u32 sync_us;    // ...time in sceGeDrawSync/sceGeListSync
@@ -279,9 +293,6 @@ static struct {
   u32 tex_words;  // ...texture address/width words (render-target checks)
   u32 t2d_us;     // ...time in 2D (through-mode) draws: guard, doubling
   u32 scr_us;     // ...time in screen words (viewport/offset/region/scissor)
-  u32 near_set;   // dev20 (G2a): projection matrices pushed
-  u32 near_resent;// ...re-sent words that already held our value
-  u32 near_skip;  // ...matrices left alone (not a w = -z perspective, or far too close)
 } stats;
 
 // dev19 (D1): a timed walker section stays open until the next list word
@@ -333,37 +344,6 @@ static u32 ge_shadow[256];
 
 static u32 diagNow(void) {
   return (sceKernelGetSystemTimeLow() - diag_t0) / 1000000U;
-}
-
-// dev19 (D2): depth-clip flag, projection z/w columns, viewport Z and depth
-// range of every kept 3D draw, logged once per distinct set. Says whether
-// near-road triangles could be clipped at the near plane instead of dropped
-// (STATUS Next 3, "dev19 options" G2). Matrix layout as PPSSPP reads it:
-// z = x*m[2] + y*m[6] + z*m[10] + m[14], w = ... m[3], m[7], m[11], m[15].
-static u32 proj_m[16];
-static u32 proj_i;
-static u32 depth_last_sig;
-static SeenSet seen_depth;
-
-static __attribute__((noinline)) void depthLog(void) {
-  log("depth t=%u fb=%06x clip=%x proj z=%06x,%06x w=%06x,%06x vpz=%06x/%06x z=%04x-%04x\n",
-      (unsigned int)diagNow(), (unsigned int)ge_shadow[GE_CMD_FRAMEBUFPTR],
-      (unsigned int)ge_shadow[GE_CMD_DEPTHCLAMPENABLE], (unsigned int)proj_m[10], (unsigned int)proj_m[14],
-      (unsigned int)proj_m[11], (unsigned int)proj_m[15], (unsigned int)ge_shadow[GE_CMD_VIEWPORTZSCALE],
-      (unsigned int)ge_shadow[GE_CMD_VIEWPORTZCENTER], (unsigned int)ge_shadow[GE_CMD_MINZ],
-      (unsigned int)ge_shadow[GE_CMD_MAXZ]);
-}
-
-static __attribute__((noinline)) void depthNote(void) {
-  u32 sig = (ge_shadow[GE_CMD_DEPTHCLAMPENABLE] * 0x9E3779B1u) ^ proj_m[10] ^ (proj_m[14] << 3) ^
-            (proj_m[11] << 7) ^ (proj_m[15] << 11) ^ (ge_shadow[GE_CMD_VIEWPORTZSCALE] << 13) ^
-            (ge_shadow[GE_CMD_VIEWPORTZCENTER] << 17) ^ (ge_shadow[GE_CMD_MINZ] << 19) ^
-            (ge_shadow[GE_CMD_MAXZ] << 23) ^ (ge_shadow[GE_CMD_FRAMEBUFPTR] << 5);
-  if (sig == depth_last_sig)
-    return;
-  depth_last_sig = sig;
-  if (firstSeen(&seen_depth, sig))
-    depthLog();
 }
 
 
@@ -1297,6 +1277,7 @@ typedef struct {
   u32 ignore_texture;
   u32 ignore_inherited; // dev15: ignore_texture set by inhCheck
   u32 ignore_clut;      // dev16: last LOADCLUT read an IGNORED target (Down only)
+  u32 tex_disp;         // dev22: the texture is the other display buffer (its address), Down set only
 
   u32 has_draws;
 
@@ -1873,7 +1854,7 @@ static __attribute__((noinline)) void ordFlush(void) {
 #define CAP_MAX 360 // 16.9 KB (dev15b: 400 x 11 words; dev15c captures used ~200)
 #define CAP_SPECIAL_MAX 64
 #define CAP_GUARD (1u << 25) // in r[6]: dev16 guard skipped the doubling
-enum { CK_KEPT, CK_DROP_FB, CK_DROP_TEX, CK_DROP_INH, CK_TARGET, CK_CLEAR, CK_DROP_CLUT };
+enum { CK_KEPT, CK_DROP_FB, CK_DROP_TEX, CK_DROP_INH, CK_TARGET, CK_CLEAR, CK_DROP_CLUT, CK_DROP_DISP };
 static u32 cap_buf[CAP_MAX][CAP_WORDS];
 static u32 cap_state, cap_n, cap_lost, cap_draws, cap_c2, cap_seen, cap_arm_t;
 static int cap_lr, cap_lr_held; // dev21 (N2): L+R captures taken, L+R held at the last poll
@@ -1964,7 +1945,9 @@ static void capDraw(u32 data) {
     return;
   }
   tme = ge_shadow[GE_CMD_TEXTUREMAPENABLE] & 1;
-  if (state.ignore_framebuf)
+  if (state.tex_disp && !state.ignore_framebuf && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE] && through)
+    kind = disp_fill ? CK_KEPT : CK_DROP_DISP; // dev22
+  else if (state.ignore_framebuf)
     kind = CK_DROP_FB;
   else if (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])
     kind = state.ignore_inherited ? CK_DROP_INH : CK_DROP_TEX;
@@ -2050,7 +2033,7 @@ static void inhCheck(void) {
 }
 
 static __attribute__((noinline)) void capWrite(void) {
-  static const char *const kn[8] = { "kept", "dfb ", "dtex", "dinh", "?", "?", "dclt", "?" };
+  static const char *const kn[8] = { "kept", "dfb ", "dtex", "dinh", "?", "?", "dclt", "ddsp" };
   char path[64];
   u32 i, len = 0;
   SceUID fd;
@@ -2069,7 +2052,7 @@ static __attribute__((noinline)) void capWrite(void) {
                    "draw, every draw after the first C2 except main-scene 3D draws (kept, before the first switch "
                    "to an IGNORED target after C2) without stencil, dst-alpha blend, masks or logic op.\n"
                    "<draw#> <kept|dfb drop: ignored target|dtex drop: target texture|dinh drop: inherited target "
-                   "texture|dclt drop: palette from an ignored target> 2d/3d p<prim> n<verts> tex=<addr>/<bufw> f<fmt> <w>x<h> tf=<func>[a=rgba][x2] "
+                   "texture|dclt drop: palette from an ignored target|ddsp drop: previous display buffer (dev22)> 2d/3d p<prim> n<verts> tex=<addr>/<bufw> f<fmt> <w>x<h> tf=<func>[a=rgba][x2] "
                    "ab=<on> bm=<eq dst src> fa/fb=<fix> at=<on>:<func>/<ref> zt=<on>:<func> zw=<writes> "
                    "st=<on>:<func>/<ref> op=<fail zfail zpass> am=<alpha mask> rgbm=<rgb mask set> lo=<logic op> "
                    "[env] box=<x0,y0-x1,y1 before scaling> -> <after> [guard: left alone, doubled already] "
@@ -2172,57 +2155,68 @@ static void capFlip(void) {
   }
 }
 
-// dev20 (G2a, Down+Left): move the near plane of a perspective projection
-// NEAR_PUSH times farther, far unchanged, so triangles reaching in front of
-// the camera get clipped at the near plane (depth clip on) instead of being
-// discarded for leaving the 4096-px drawing space (PPSSPP's rule; STATUS
-// Next 3 "dev19 result"). Depth values change (no compensation: G2b).
-// Matrix layout as in D2: z = ... z*m[10] + m[14], w = ... z*m[11] + m[15].
-static u32 *proj_addr10, *proj_addr14;
+static int (*_sceGeListSync)(int, int); // defined with the wait-timer hooks
 
-static __attribute__((noinline)) void nearPush(void) {
-  float m10, m14, n, f, nn;
-  u32 w10, w14;
+// dev22 (N3b): the previous native frame (display copy, 565, pitch 960),
+// every second pixel of every second row, into the display buffer a pass
+// samples (480x272, 5551 or 565, width bufw), through the uncached mirror.
+static __attribute__((noinline)) void dispDownscale(u32 a, u32 bufw, u32 fmt) {
+  const u32 *src = (const u32 *)(DISPLAY_BUFFER | 0x40000000);
+  u32 *dst = (u32 *)(a | 0x40000000);
+  u32 x, y;
 
-  if (!proj_addr10 || !proj_addr14 || proj_m[11] != 0xbf8000 || proj_m[15] != 0) {
-    stats.near_skip++;
-    return;
+  sceKernelDcacheWritebackInvalidateRange((void *)a, bufw * 2 * 272);
+  for (y = 0; y < 272; y++) {
+    const u32 *s = src + y * PITCH; // native row 2y (480 words per row)
+    u32 *d = dst + y * (bufw >> 1);
+    for (x = 0; x < 240; x++) {
+      u32 v = (s[2 * x] & 0xffff) | (s[2 * x + 1] << 16); // native pixels 4x and 4x+2
+      if (fmt == 1) // 565 -> 5551 (R low), both halves at once
+        v = (v & 0x001f001f) | ((v >> 1) & 0x7fe07fe0) | 0x80008000;
+      d[x] = v;
+    }
   }
-  m10 = f24ToFloat(proj_m[10]);
-  m14 = f24ToFloat(proj_m[14]);
-  if (!(m10 < -1.0f) || !(m14 < 0.0f)) {
-    stats.near_skip++;
-    return;
-  }
-  n = m14 / (m10 - 1.0f);
-  f = m14 / (m10 + 1.0f);
-  nn = n * NEAR_PUSH;
-  if (!(f > nn * 2.0f)) {
-    stats.near_skip++;
-    return;
-  }
-  w10 = (GE_CMD_PROJMATRIXDATA << 24) | floatToF24(-(f + nn) / (f - nn));
-  w14 = (GE_CMD_PROJMATRIXDATA << 24) | floatToF24(-2.0f * f * nn / (f - nn));
-  if (*proj_addr10 == ((GE_CMD_PROJMATRIXDATA << 24) | proj_m[10]))
-    patchStore(patch_table, (u32)proj_addr10, w10, *proj_addr10, patch_clock);
-  if (*proj_addr14 == ((GE_CMD_PROJMATRIXDATA << 24) | proj_m[14]))
-    patchStore(patch_table, (u32)proj_addr14, w14, *proj_addr14, patch_clock);
-  PUT(proj_addr10, w10);
-  PUT(proj_addr14, w14);
-  stats.near_set++;
 }
 
-// A projection word this plugin rewrote and the game re-sent unchanged:
-// returns the game's original data, so D2 and nearPush see the real matrix.
-static __attribute__((noinline)) u32 projOriginal(u32 *addr, u32 op) {
-  PatchEntry *e = patchLookup(patch_table, (u32)addr);
-  if (e && e->written == op) {
-    stats.near_resent++;
-    return e->original & 0xffffff;
-  }
-  return op & 0xffffff;
-}
+// dev22: 1 = keep the pass (N3b and its buffer holds a picture), 0 = drop it.
+static __attribute__((noinline)) int dispPass(u32 a) {
+  static int logged = 0;
+  u32 fmt, bufw, t0, dt;
 
+  if (!logged) {
+    logged = 1;
+    log("dev22 t=%u texture %08x is the previous display buffer: passes %s\n", (unsigned int)diagNow(),
+        (unsigned int)a, disp_fill ? "kept, buffer filled (N3b)" : "dropped (N3a)");
+  }
+  if (!disp_fill)
+    return 0;
+  if (fill_serial == flip_serial && fill_addr == a)
+    return 1;
+  fmt = ge_shadow[GE_CMD_TEXFORMAT] & 0xf;
+  bufw = ge_shadow[GE_CMD_TEXBUFWIDTH0] & 0xffff;
+  if (fmt > 1 || bufw < 480 || bufw > 1024 || (bufw & 1))
+    return 0;
+  // The flip copy of the previous frame must have run (peek, never wait:
+  // a copy queued behind this stalled list would never finish).
+  if (copy_qid >= 0 && _sceGeListSync && _sceGeListSync(copy_qid, 1) > 0) {
+    stats.fill_waits++;
+    return a == filled[0] || a == filled[1];
+  }
+  t0 = sceKernelGetSystemTimeLow();
+  dispDownscale(a, bufw, fmt);
+  dt = sceKernelGetSystemTimeLow() - t0;
+  stats.fills++;
+  stats.fill_us += dt;
+  if (dt > stats.fill_max)
+    stats.fill_max = dt;
+  fill_serial = flip_serial;
+  fill_addr = a;
+  if (a != filled[0]) {
+    filled[1] = filled[0];
+    filled[0] = a;
+  }
+  return 1;
+}
 
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
 void patchGeList(u32 *list, u32 *stall) {
@@ -2290,28 +2284,8 @@ void patchGeList(u32 *list, u32 *stall) {
           // list += 16;
         // break;
 
-      // dev19 (D1/D2): matrix words counted; the projection kept for D2.
-      case GE_CMD_PROJMATRIXNUMBER:
-        proj_i = data & 15;
-        proj_addr10 = proj_addr14 = 0;
-        break;
+      // dev19 (D1): matrix words counted (dev22: D2's projection copy removed).
       case GE_CMD_PROJMATRIXDATA:
-      {
-        u32 idx = proj_i & 15;
-        // dev20 (G2a): m10/m14 may hold our value in a re-sent list.
-        if (near_push && (idx == 10 || idx == 14))
-          data = projOriginal(list, op);
-        proj_m[idx] = data;
-        if (idx == 10)
-          proj_addr10 = list;
-        else if (idx == 14)
-          proj_addr14 = list;
-        proj_i++;
-        stats.mtx_words++;
-        if (near_push && idx == 15)
-          nearPush();
-        break;
-      }
       case GE_CMD_BONEMATRIXDATA:
       case GE_CMD_WORLDMATRIXDATA:
       case GE_CMD_VIEWMATRIXDATA:
@@ -2513,7 +2487,19 @@ void patchGeList(u32 *list, u32 *stall) {
         // therefore NOPing it makes character invisible.
         stats.prims++;
 
-        if (state.ignore_framebuf || (state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
+        // dev22 (N3a/N3b): a 2D pass sampling the other display buffer.
+        int disp_keep = 0;
+        if (state.tex_disp && !state.ignore_framebuf && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE] &&
+            (state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH) {
+          if (!dispPass(state.tex_disp)) {
+            stats.nop_disp++;
+            PUT(list, 0);
+            break;
+          }
+          disp_keep = 1; // N3b: the buffer holds the previous frame; the dtex rule doesn't apply
+        }
+
+        if (state.ignore_framebuf || (!disp_keep && state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
           if (state.ignore_framebuf) {
             stats.nop_fb++;
             if (!cap_seen) {
@@ -2540,9 +2526,6 @@ void patchGeList(u32 *list, u32 *stall) {
 
         if (data & 0xffff)
           native_frame_ready = 1;
-
-        if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) != GE_VTYPE_THROUGH)
-          depthNote();
 
         if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH) {
           u16 count = data & 0xffff;
@@ -2851,6 +2834,10 @@ exit_loop:
         if (state.texbufptr[index] && state.texbufwidth[index]) {
           state.ignore_inherited = 0;
           u32 texaddr = dryAddr(((state.texbufwidth[index] & 0x0f0000) << 8) | (state.texbufptr[index] & 0xffffff));
+          // dev22: the other display buffer, sampled by a pass (N3a/N3b decide at PRIM).
+          if (index == 0)
+            state.tex_disp = (env_ram && texaddr != state.framebuf &&
+                              (texaddr == disp_addr[0] || texaddr == disp_addr[1])) ? texaddr : 0;
           if (env_ram && texaddr == ENV_RAM_ADDR) {
             // dev14: the reflection samples the RAM copy where the game's
             // words point (the env target is not in fbreg, so not dropped).
@@ -2997,7 +2984,7 @@ void copyFrameBuffer() {
                  (void *)VRAM_DRAW_BUFFER_OFFSET,
                  0, 0, PITCH, (void *)DISPLAY_BUFFER);
   sceGuFinish();
-  _sceGeListEnQueue((void *)RENDER_LIST, NULL, -1, NULL);
+  copy_qid = _sceGeListEnQueue((void *)RENDER_LIST, NULL, -1, NULL);
 }
 
 int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
@@ -3151,9 +3138,11 @@ static __attribute__((noinline)) void reportWalk(void) {
       (unsigned int)(stats.walk_us / f), (unsigned int)(stats.flush_us / f), (unsigned int)stats.walk_max,
       (unsigned int)(stats.words / f), (unsigned int)(stats.mtx_words / f), (unsigned int)(stats.tex_words / f),
       (unsigned int)(stats.t2d_us / f), (unsigned int)(stats.scr_us / f), "");
-  if (near_push)
-    log("dev20 t=%u near set=%u resent=%u skip=%u\n", (unsigned int)diagNow(),
-        (unsigned int)stats.near_set, (unsigned int)stats.near_resent, (unsigned int)stats.near_skip);
+  if (env_ram)
+    log("dev22 t=%u disp drops=%u fills=%u fill %uus avg, max %uus, waits=%u\n", (unsigned int)diagNow(),
+        (unsigned int)stats.nop_disp, (unsigned int)stats.fills,
+        (unsigned int)(stats.fills ? stats.fill_us / stats.fills : 0), (unsigned int)stats.fill_max,
+        (unsigned int)stats.fill_waits);
 }
 
 // dev18 (S2): per flip, how long the game waits for vblank and for the GE.
@@ -3223,6 +3212,11 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   }
 
   stats.flips++;
+  flip_serial++;
+  if (((u32)topaddr & 0x0fffffff) && ((u32)topaddr & 0x0fffffff) != disp_addr[0]) {
+    disp_addr[1] = disp_addr[0];
+    disp_addr[0] = (u32)topaddr & 0x0fffffff;
+  }
   walkFlip();
   reportStats();
   diagDump();
@@ -3464,11 +3458,12 @@ int module_start(SceSize args, void *argp) {
   // Experiment A: D-pad Down (Up wins; never in the XMB).
   if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     downSetup();
-    // dev20/21 (G2a/G2c): Down+Left = near-plane push (dev19's pivot 3500
-    // cut the sky). Down+Right is plain Down since dev21 (W1 gained nothing).
-    if ((pad.Buttons & (PSP_CTRL_DOWN | PSP_CTRL_LEFT)) == (PSP_CTRL_DOWN | PSP_CTRL_LEFT)) {
-      near_push = 1;
-      down_variant = 1;
+    // dev22 (N3b): Down+Right = the nitro filter rebuilt from the previous
+    // native frame. Down+Left is plain Down again (dev20/21's near-plane push
+    // had no visible effect; code removed).
+    if ((pad.Buttons & (PSP_CTRL_DOWN | PSP_CTRL_RIGHT)) == (PSP_CTRL_DOWN | PSP_CTRL_RIGHT)) {
+      disp_fill = 1;
+      down_variant = 2;
     }
   } else if (fixes_enabled && !upstream_screen) {
     // dev21 (R1b): Ridge Racers gets the Down set without a button, decided
@@ -3482,7 +3477,7 @@ int module_start(SceSize args, void *argp) {
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, 1 copy per frame" : "off");
   if (env_ram)
     log("down variant: y pivot %d%s, cpu %u MHz at boot\n", pivot_y,
-        down_variant == 1 ? ", near plane x10 (down+left)" : "", (unsigned int)sctrlHENGetSpeed());
+        down_variant == 2 ? ", nitro filter from the native frame (down+right)" : "", (unsigned int)sctrlHENGetSpeed());
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
