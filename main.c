@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev20"
+#define GEPATCH_DEV_VERSION "dev21"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -168,11 +168,11 @@ static u32 max_row = HEIGHT - 1;
 // the native screen sits higher in the 4096-px drawing space, more room
 // below it (guard-band theory for Ridge Racers' orange slab).
 static int pivot_y = PIVOT;
-static int down_variant = 0; // dev20: 1 Down+Left (near push), 2 Down+Right (walker fast path)
-static int rr_default = 0;   // dev20 (R1): Ridge Racers (UCES-00002) boots as Down without a button
-static int near_push = 0;    // dev20 (G2a): projection near plane NEAR_PUSH times farther
-static int walk_fast = 0;    // dev20 (W1): plain list words skip the switch
-#define NEAR_PUSH 3.0f
+static int down_variant = 0; // 1 Down+Left (near push)
+static int rr_default = 0;   // dev21 (R1b): Ridge Racers (UCES-00002) got the Down set without a button
+static int rr_pending = 0;   // ...decided at the first list (disc0 isn't readable in module_start)
+static int near_push = 0;    // dev20 (G2a), dev21 (G2c): projection near plane NEAR_PUSH times farther
+#define NEAR_PUSH 10.0f      // dev21 (G2c); dev20's 3 had no visible effect
 
 // dev17: D-pad Right = dry walk, the frame-rate split (STATUS Next 3). The
 // GE hooks walk every list with the default rules, but nothing is written
@@ -279,7 +279,6 @@ static struct {
   u32 tex_words;  // ...texture address/width words (render-target checks)
   u32 t2d_us;     // ...time in 2D (through-mode) draws: guard, doubling
   u32 scr_us;     // ...time in screen words (viewport/offset/region/scissor)
-  u32 fast_words; // dev20 (W1): words taken by the fast path
   u32 near_set;   // dev20 (G2a): projection matrices pushed
   u32 near_resent;// ...re-sent words that already held our value
   u32 near_skip;  // ...matrices left alone (not a w = -z perspective, or far too close)
@@ -1877,6 +1876,7 @@ static __attribute__((noinline)) void ordFlush(void) {
 enum { CK_KEPT, CK_DROP_FB, CK_DROP_TEX, CK_DROP_INH, CK_TARGET, CK_CLEAR, CK_DROP_CLUT };
 static u32 cap_buf[CAP_MAX][CAP_WORDS];
 static u32 cap_state, cap_n, cap_lost, cap_draws, cap_c2, cap_seen, cap_arm_t;
+static int cap_lr, cap_lr_held; // dev21 (N2): L+R captures taken, L+R held at the last poll
 static u32 cap_post, cap_special, cap_skipped; // dev15b filter, see above
 static int cap_open = -1; // record whose box is read again after scaling
 static u32 cap_vaddr, cap_vtype, cap_lower, cap_upper;
@@ -2057,8 +2057,8 @@ static __attribute__((noinline)) void capWrite(void) {
   int k1;
 
   // Down boots get their own files, so an A/B pair survives.
-  snprintf(path, sizeof(path), "%s%s%s.txt", CAP_PREFIX, game_id[0] ? game_id : "unknown",
-           env_ram ? "_down" : "");
+  snprintf(path, sizeof(path), "%s%s%s%s.txt", CAP_PREFIX, game_id[0] ? game_id : "unknown",
+           env_ram ? "_down" : "", cap_lr == 1 ? "_lr1" : cap_lr == 2 ? "_lr2" : cap_lr == 3 ? "_lr3" : "");
   k1 = pspSdkSetK1(0);
   fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
   if (fd >= 0) {
@@ -2133,9 +2133,33 @@ static __attribute__((noinline)) void capWrite(void) {
 }
 
 // At every flip: arm, close and write the capture.
+// dev21 (N2): L+R held during a race captures the next frame (up to 3 per
+// boot, released in between), e.g. during Ridge Racers' nitro bloom.
+// Checked every 8th flip; files ..._lr1.txt to _lr3.txt.
+
+static __attribute__((noinline)) int lrHeld(void) {
+  SceCtrlData pad;
+  int k1 = pspSdkSetK1(0);
+  int r = sceCtrlPeekBufferPositive(&pad, 1);
+  pspSdkSetK1(k1);
+  return r > 0 && (pad.Buttons & (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER)) ==
+                      (PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER);
+}
+
 static void capFlip(void) {
+  static u32 polls;
   if (!diag_enabled)
     return;
+  if (cap_state != 1 && cap_lr < 3 && (++polls & 7) == 0) {
+    int held = lrHeld();
+    if (held && !cap_lr_held) {
+      cap_lr++;
+      cap_state = 0;
+      cap_seen = 1;
+      cap_arm_t = diagNow();
+    }
+    cap_lr_held = held;
+  }
   if (cap_state == 0 && cap_seen && (int)(diagNow() - cap_arm_t) >= 0) {
     cap_state = 1;
     cap_n = cap_lost = cap_draws = cap_c2 = cap_post = cap_special = cap_skipped = 0;
@@ -2199,30 +2223,6 @@ static __attribute__((noinline)) u32 projOriginal(u32 *addr, u32 op) {
   return op & 0xffffff;
 }
 
-// dev20 (W1, Down+Right): commands with a case in patchGeList's switch (or
-// its nested switches) take the full path; every other word only updates
-// the register shadows. Keep this list in step with the switch.
-static u8 walk_slow[256];
-static const u8 walk_slow_cmds[] = {
-  GE_CMD_BASE, GE_CMD_OFFSETADDR, GE_CMD_ORIGIN, GE_CMD_CALL, GE_CMD_BJUMP, GE_CMD_JUMP, GE_CMD_RET,
-  GE_CMD_END, GE_CMD_SIGNAL, GE_CMD_FINISH, GE_CMD_IADDR, GE_CMD_VADDR, GE_CMD_VERTEXTYPE,
-  GE_CMD_BEZIER, GE_CMD_SPLINE, GE_CMD_BOUNDINGBOX, GE_CMD_PRIM, GE_CMD_LOADCLUT,
-  GE_CMD_FRAMEBUFPIXFORMAT, GE_CMD_FRAMEBUFPTR, GE_CMD_FRAMEBUFWIDTH, GE_CMD_ZBUFPTR, GE_CMD_ZBUFWIDTH,
-  GE_CMD_TEXADDR0, GE_CMD_TEXADDR1, GE_CMD_TEXADDR2, GE_CMD_TEXADDR3, GE_CMD_TEXADDR4, GE_CMD_TEXADDR5,
-  GE_CMD_TEXADDR6, GE_CMD_TEXADDR7, GE_CMD_TEXBUFWIDTH0, GE_CMD_TEXBUFWIDTH1, GE_CMD_TEXBUFWIDTH2,
-  GE_CMD_TEXBUFWIDTH3, GE_CMD_TEXBUFWIDTH4, GE_CMD_TEXBUFWIDTH5, GE_CMD_TEXBUFWIDTH6, GE_CMD_TEXBUFWIDTH7,
-  GE_CMD_TRANSFERSTART, GE_CMD_CLEARMODE, GE_CMD_VIEWPORTXSCALE, GE_CMD_VIEWPORTYSCALE,
-  GE_CMD_VIEWPORTXCENTER, GE_CMD_VIEWPORTYCENTER, GE_CMD_OFFSETX, GE_CMD_OFFSETY, GE_CMD_REGION1,
-  GE_CMD_REGION2, GE_CMD_SCISSOR1, GE_CMD_SCISSOR2,
-  GE_CMD_PROJMATRIXNUMBER, GE_CMD_PROJMATRIXDATA, GE_CMD_BONEMATRIXDATA, GE_CMD_WORLDMATRIXDATA,
-  GE_CMD_VIEWMATRIXDATA, GE_CMD_TGENMATRIXDATA,
-};
-
-static void walkFastInit(void) {
-  u32 i;
-  for (i = 0; i < sizeof(walk_slow_cmds); i++)
-    walk_slow[walk_slow_cmds[i]] = 1;
-}
 
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
 void patchGeList(u32 *list, u32 *stall) {
@@ -2254,27 +2254,6 @@ void patchGeList(u32 *list, u32 *stall) {
     stats.words++;
     u32 cmd = op >> 24;
     u32 data = op & 0xffffff;
-
-    // dev20 (W1): a run of plain words in a tight loop; the for's list++
-    // then lands on the first word that needs the switch (or the stall).
-    if (walk_fast && !walk_slow[cmd] && cap_open < 0) {
-      for (;;) {
-        state.ge_cmd[cmd] = data;
-        ge_shadow[cmd] = data;
-        last_patched_word[cmd] = op;
-        stats.fast_words++;
-        if (++list == stall)
-          break;
-        op = *list;
-        cmd = op >> 24;
-        data = op & 0xffffff;
-        if (walk_slow[cmd])
-          break;
-        stats.words++;
-      }
-      list--;
-      continue;
-    }
 
     if (cap_open >= 0)
       capClose();
@@ -3040,7 +3019,11 @@ int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
   return _sceGeListUpdateStallAddr(qid, stall);
 }
 
+static void rrCheck(void);
+
 int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+  if (rr_pending)
+    rrCheck();
   stats.lists++;
   patch_clock++;
   if (state.has_draws && !dry_walk) {
@@ -3059,6 +3042,8 @@ int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListAr
 }
 
 int sceGeListEnQueueHeadPatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+  if (rr_pending)
+    rrCheck();
   stats.heads++;
   patch_clock++;
   resetGeState();
@@ -3089,6 +3074,34 @@ static __attribute__((noinline)) int readBootGameId(void) {
   }
   memcpy(game_id, id, sizeof(game_id));
   return id[0] != 0;
+}
+
+// The Down set (experiment A, Y pivot, one copy per frame, ...): from
+// module_start when Down is held, or at the first list (dev21, R1b).
+static void downSetup(void) {
+  env_ram = 1;
+  max_row = ENV_MAX_Y;
+  pivot_y = PIVOT_Y_DOWN;
+  memset((void *)((DISPLAY_BUFFER | 0x40000000) + (ENV_MAX_Y + 1) * PITCH * 2), 0,
+         (HEIGHT - ENV_MAX_Y - 1) * PITCH * 2);
+}
+
+// dev21 (R1b): at the first EnQueue/EnQueueHead of a boot without Down.
+// disc0: is readable by then (dev20's read in module_start failed).
+static __attribute__((noinline)) void rrCheck(void) {
+  int k1 = pspSdkSetK1(0);
+  int ok = readBootGameId();
+  pspSdkSetK1(k1);
+  rr_pending = 0;
+  if (ok && strcmp(game_id, "UCES-00002") == 0) {
+    downSetup();
+    rr_default = 1;
+    log("dev21 t=%u game %s: Down set on at the first list (default, no button)\n", (unsigned int)diagNow(),
+        game_id);
+  } else {
+    log("dev21 t=%u game %s at the first list: no Down set%s\n", (unsigned int)diagNow(),
+        game_id[0] ? game_id : "?", ok ? "" : " (id not read)");
+  }
 }
 
 static __attribute__((noinline)) void logGameInfo(void) {
@@ -3137,11 +3150,10 @@ static __attribute__((noinline)) void reportWalk(void) {
       (unsigned int)stats.walks, (unsigned int)stats.walk_us, (unsigned int)stats.flush_us,
       (unsigned int)(stats.walk_us / f), (unsigned int)(stats.flush_us / f), (unsigned int)stats.walk_max,
       (unsigned int)(stats.words / f), (unsigned int)(stats.mtx_words / f), (unsigned int)(stats.tex_words / f),
-      (unsigned int)(stats.t2d_us / f), (unsigned int)(stats.scr_us / f), walk_fast ? " fast" : "");
-  if (walk_fast || near_push)
-    log("dev20 t=%u fast words=%u; near set=%u resent=%u skip=%u\n", (unsigned int)diagNow(),
-        (unsigned int)stats.fast_words, (unsigned int)stats.near_set, (unsigned int)stats.near_resent,
-        (unsigned int)stats.near_skip);
+      (unsigned int)(stats.t2d_us / f), (unsigned int)(stats.scr_us / f), "");
+  if (near_push)
+    log("dev20 t=%u near set=%u resent=%u skip=%u\n", (unsigned int)diagNow(),
+        (unsigned int)stats.near_set, (unsigned int)stats.near_resent, (unsigned int)stats.near_skip);
 }
 
 // dev18 (S2): per flip, how long the game waits for vblank and for the GE.
@@ -3450,26 +3462,18 @@ int module_start(SceSize args, void *argp) {
   if (pad.Buttons & PSP_CTRL_CIRCLE)
     video_switch = 0;
   // Experiment A: D-pad Down (Up wins; never in the XMB).
-  // dev20 (R1): Ridge Racers gets the Down set without a button; Killzone
-  // and LocoRoco keep the dev7 behaviour unless Down is held (owner's rule).
-  rr_default = readBootGameId() && strcmp(game_id, "UCES-00002") == 0;
-  if (((pad.Buttons & PSP_CTRL_DOWN) || rr_default) && fixes_enabled && !upstream_screen) {
-    env_ram = 1;
-    max_row = ENV_MAX_Y;
-    pivot_y = PIVOT_Y_DOWN;
-    // dev20 (G2a): Down+Left = near-plane push (dev19's pivot 3500 cut the
-    // sky). (W1): Down+Right = walker fast path (dev19's CPU 333 changed
-    // nothing: the clock was 333 already).
+  if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
+    downSetup();
+    // dev20/21 (G2a/G2c): Down+Left = near-plane push (dev19's pivot 3500
+    // cut the sky). Down+Right is plain Down since dev21 (W1 gained nothing).
     if ((pad.Buttons & (PSP_CTRL_DOWN | PSP_CTRL_LEFT)) == (PSP_CTRL_DOWN | PSP_CTRL_LEFT)) {
       near_push = 1;
       down_variant = 1;
-    } else if ((pad.Buttons & (PSP_CTRL_DOWN | PSP_CTRL_RIGHT)) == (PSP_CTRL_DOWN | PSP_CTRL_RIGHT)) {
-      walk_fast = 1;
-      walkFastInit();
-      down_variant = 2;
     }
-    memset((void *)((DISPLAY_BUFFER | 0x40000000) + (ENV_MAX_Y + 1) * PITCH * 2), 0,
-           (HEIGHT - ENV_MAX_Y - 1) * PITCH * 2);
+  } else if (fixes_enabled && !upstream_screen) {
+    // dev21 (R1b): Ridge Racers gets the Down set without a button, decided
+    // at the first list; Killzone and LocoRoco keep the dev7 behaviour.
+    rr_pending = 1;
   }
   log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s, envmap %s\n",
       GEPATCH_DEV_VERSION, sceKernelInitApitype(), fixes_enabled ? "on" : "off",
@@ -3477,12 +3481,8 @@ int module_start(SceSize args, void *argp) {
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, 1 copy per frame" : "off");
   if (env_ram)
-    log("down variant: y pivot %d%s%s, cpu %u MHz at boot\n", pivot_y,
-        down_variant == 1 ? ", near plane x3 (down+left)" : down_variant == 2 ? ", walker fast path (down+right)" : "",
-        (rr_default && !(pad.Buttons & PSP_CTRL_DOWN)) ? ", default for UCES-00002 (no button)" : "",
-        (unsigned int)sctrlHENGetSpeed());
-  else if (game_id[0])
-    log("game %s at boot: no Down set\n", game_id);
+    log("down variant: y pivot %d%s, cpu %u MHz at boot\n", pivot_y,
+        down_variant == 1 ? ", near plane x10 (down+left)" : "", (unsigned int)sctrlHENGetSpeed());
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
