@@ -1,4 +1,4 @@
-dev18 built 2026-12-17, **not installed** (Vita offline; STATUS Stage). [agent] Install: back up the Vita's `ux0:pspemu/seplugins/ge_patch_dev.prx` (dev17, sha256 bdafea85…0dff) to `../vita-backup/2026-12-17-dev17/`, upload dev18, read it back (sha256 35157816…c8de). Send back `ux0:pspemu/ge_patch_dev.txt` plus photos.
+dev18 **installed** 2026-12-17 (read back, sha256 35157816…c8de; dev17 backed up to `../vita-backup/2026-12-17-dev17/`). [agent] After the test: copy `ux0:pspemu/ge_patch_dev.txt` (dev18 starts at line 5198) and the screenshots into `../vita-logs/<date>/`.
 
 [owner] dev18 test (boot button held at launch until the game starts), about 1 min of racing/play each:
 1. Ridge Racers, D-pad **Down**: same as dev17 (HUD, slab as small as in dev17); fps should be at least dev17's.
