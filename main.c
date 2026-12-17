@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev15b"
+#define GEPATCH_DEV_VERSION "dev15c"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -60,13 +60,18 @@ void logmsg(const char *msg) {
   pspSdkSetK1(k1);
 }
 
+// One shared line buffer, not 200 bytes on the caller's stack (dev15c): the
+// hooks run on the game thread's kernel stack, and dev15's bigger flip-hook
+// frame (696 bytes vs 632 in dev9, the largest that booted) crashed Ridge
+// Racers at its first flip. Two threads logging at once can garble a line;
+// snprintf is bounded, so nothing worse.
+static char log_msg[200];
 #define log(...) \
 do { \
   if (log_lines_left > 0) { \
-    char msg[200]; \
     log_lines_left--; \
-    snprintf(msg, sizeof(msg), __VA_ARGS__); \
-    logmsg(msg); \
+    snprintf(log_msg, sizeof(log_msg), __VA_ARGS__); \
+    logmsg(log_msg); \
     if (log_lines_left == 0) \
       logmsg("log line limit reached\n"); \
   } \
@@ -936,7 +941,7 @@ static void carDump(void) {
 #undef CAT
 }
 
-static void diagDump(void) {
+static __attribute__((noinline)) void diagDump(void) {
   static const char *const kind_names[] = { "drop-fb ", "drop-tex", "kept-rt ", "kept-map" };
   static const char *const map_names[] = { "uv", "proj", "env", "m3" };
   static u32 last_dump = 0;
@@ -1702,7 +1707,7 @@ static void ordNote(u32 type, u32 value, u32 width) {
 
 // "d<draws> T<offset>/<width>" target switch, "C<flags>" clear (1 colour,
 // 2 alpha/stencil, 4 depth), "F" flip; d = draws walked before the event.
-static void ordFlush(void) {
+static __attribute__((noinline)) void ordFlush(void) {
   char line[180];
   u32 i, len = 0;
   for (i = 0; i < ord_n; i++) {
@@ -1917,7 +1922,7 @@ static u32 glowSum(void) {
   return sum;
 }
 
-static void capWrite(void) {
+static __attribute__((noinline)) void capWrite(void) {
   static const char *const kn[4] = { "kept", "dfb ", "dtex", "dinh" };
   char path[64];
   u32 i, len = 0;
@@ -2735,7 +2740,7 @@ int sceGeListEnQueueHeadPatched(const void *list, void *stall, int cbid, PspGeLi
 
 // Game ID for the log: the disc ID from UMD_DATA.BIN (ISO/UMD) plus the boot
 // file (shows the PSN title folder for EBOOT.PBP games).
-static void logGameInfo(void) {
+static __attribute__((noinline)) void logGameInfo(void) {
   char id[11];
   int i, k1;
   SceUID fd;
@@ -2764,7 +2769,7 @@ static void logGameInfo(void) {
 }
 
 // One "stats" line every 5 s for the first minute, then every 60 s.
-static void reportStats(void) {
+static __attribute__((noinline)) void reportStats(void) {
   static u32 last_report = 0;
   static int reports = 0;
   u32 now = sceKernelGetSystemTimeLow();
