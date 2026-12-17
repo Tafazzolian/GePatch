@@ -1,16 +1,10 @@
-dev18 **installed** 2026-12-17 (read back, sha256 35157816…c8de; dev17 backed up to `../vita-backup/2026-12-17-dev17/`). [agent] After the test: copy `ux0:pspemu/ge_patch_dev.txt` (dev18 starts at line 5198) and the screenshots into `../vita-logs/<date>/`.
+dev18 tested 2026-12-17 (STATUS Next 3 "dev18 result", logs `../vita-logs/2026-12-17n/`). dev19 is not built: it waits for the owner's choice (STATUS Next 3 "dev19 options").
 
-[owner] dev18 test (boot button held at launch until the game starts), about 1 min of racing/play each:
-1. Ridge Racers, D-pad **Down**: same as dev17 (HUD, slab as small as in dev17); fps should be at least dev17's.
-2. Ridge Racers, **no button**: the fps and wait reference for Down.
-3. Ridge Racers, D-pad **Left**: the wait timer at PSP res.
-4. LocoRoco, D-pad **Down** (owed since dev17): anything missing near the top?
+[owner] Choose dev19: D1 (walker breakdown, every boot, log only) + D2 (depth-clip/near-plane state, Down, log only) recommended; F2 (cached list reads) and A2 (Y pivot 3500) optional.
+[owner] Optional, cheap: LocoRoco with **no button** at the same level and spot where Down dropped frames; it tells whether Down causes LocoRoco's drops.
+[owner] The Vita's PS+START screenshots keep coming out black (6 times now, dev18's `235321` too); a phone photo of the screen works.
 
-How to read it (agent): STATUS Next 3 "dev18"; lines `wait t=… per flip v+g us` (every boot), `dev16 … copy skips=` (Down), `stats … copies= flips=`.
-
-[owner] Still owed from the dev17 plan: LocoRoco with D-pad **Down**, about 1 min: anything missing near the top of the screen? (Needed before Down's Y pivot can become a default anywhere.) Optional: LocoRoco Left, and Killzone Left in the same mission as the dev17 Right/Down boots (fps table).
-[owner] The Vita's PS+START screenshots of the dev17 boots came out black (also happened 3 times before); if it happens again, a phone photo of the screen works.
-
+[owner] Optional: LocoRoco Left, and Killzone Left in the same mission as the dev17 Right/Down boots (fps table).
 [owner] Filters (STATUS Open threads): try Adrenaline 8's built-in filters first (Sharp bilinear, Advanced AA, Scale2x) on Ridge Racers with an L boot; a new filter is a separate Vita-side project.
 [owner] Optional: an L-boot (no plugins) photo of the player car's rear window at the same spot as `152959.jpg`, to check whether dev14's noisy reflection is just the native resolution.
 [owner] Optional: whether to try a Vita-side CPU overclock plugin (STATUS.md Open threads).
