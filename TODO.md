@@ -1,8 +1,8 @@
 # TODO
 
-dev11 tested 2026-12-17 (`../vita-logs/2026-12-17d`): Ridge Racers' black car is fixed with D-pad Down. dev11 stays installed.
+Nothing awaiting test. dev11 stays installed: default boot is fine; **don't use D-pad Down** (its depth move slows LocoRoco/Killzone and draws a line; Ridge Racers' cars get green/yellow artifacts). Evidence `../vita-logs/2026-12-17d`, `../vita-logs/2026-12-17e`.
 
-[owner] With dev11, hold D-pad Down at launch in Killzone and in LocoRoco; play a minute each and say whether anything looks different from a normal boot (depth errors, missing or broken graphics, freezes). If both are fine, the agent builds dev12 with experiment A as the default (no button needed).
-[owner] Optional: in Ridge Racers with L held (no plugins), race to the bridge and take a screenshot close behind your car, to see whether the real game also shows small bright green/yellow spots in the car reflections (dev11 shows some).
+[owner] Decide dev12 (STATUS.md Next 1, "dev12 options"): (1, recommended) normal depth buffer again, Ridge Racers' env map behind a 3-pixel black strip at the bottom of the screen (Down only), plus an env-map dump to find the green/yellow spots; or (2) the copy-to-RAM approach (no strip, 2+ builds).
+[owner] Optional: a Killzone screenshot of the line at the top with Down, if it is still wanted for the record.
 [owner] Still open: does the default boot feel laggy in races? (Log: same ~29 fps in every build.)
 [owner] Optional: whether to try a Vita-side CPU overclock plugin (STATUS.md Open threads).
