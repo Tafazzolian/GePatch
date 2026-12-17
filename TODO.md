@@ -1,4 +1,4 @@
-dev15 (built 2026-12-17, **not installed**; sha256 ea2b3157…a5bcd). Install: first copy the Vita's dev14 `ux0:pspemu/seplugins/ge_patch_dev.prx` to `../vita-backup/2026-12-17-dev14/`, then upload the new `ge_patch_dev.prx` there (FTP `ftp://192.168.1.4:1337`, absolute `/ux0:/…` paths).
+dev15 (sha256 ea2b3157…a5bcd) **installed 2026-12-17**, untested; dev14 backed up to `../vita-backup/2026-12-17-dev14/`.
 
 [owner] How to test dev15 (STATUS Last change, Next 3):
 1. Ridge Racers, normal launch (no button): one race. Photos at about 0'05"-0'10" and at about 0'30". Keep racing for at least 1 minute after the race starts (the one-frame capture runs once, about 35 s after the race scene begins).

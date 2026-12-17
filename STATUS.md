@@ -2,7 +2,7 @@
 
 **Goal:** more PSP games at 960x544 in Adrenaline on the owner's Vita, by improving GePatch v0.2. Test games: Ridge Racers (UCES-00002), Killzone: Liberation (UCUS-98646, the .cso), LocoRoco (UCES-00304, a control game that worked on upstream).
 
-**Stage:** dev15 built 2026-12-17 (sha256 ea2b3157…a5bcd, bss 121.9 KB), **not installed**; dev14 is on the Vita. dev15 = A/B test of the glow composite (Next 3) plus a one-frame draw capture. Known-good build for all three games: dev7, git tag `good-dev7` (prx in `../vita-backup/2026-12-16-dev7/`). How to test: TODO.md.
+**Stage:** dev15 (sha256 ea2b3157…a5bcd, bss 121.9 KB) **installed 2026-12-17, untested** (read back from the Vita, hash matches); the dev14 it replaced is in `../vita-backup/2026-12-17-dev14/` (sha256 fa086176…43be4, has dev14's `envmap_ram` dump string). dev15 = A/B test of the glow composite (Next 3) plus a one-frame draw capture. Known-good build for all three games: dev7, git tag `good-dev7` (prx in `../vita-backup/2026-12-16-dev7/`). How to test: TODO.md.
 
 **Last change (2026-12-17, dev15):** every boot is dev14 plus diagnostics; only **D-pad Down** changes drawing.
 - Down: a draw that, after a switch to a kept target, still uses a texture set before the switch which starts an IGNORED target of the same list is dropped (`inhCheck`, counted as `inh=` in the stats line; log `texture … inherited across a target switch …`). Meant for Ridge Racers' glow composite. Per list like upstream's check, so not the persistent registry rejected in Decisions.
@@ -134,4 +134,4 @@
 - Known gap: a game that copies an already-patched list to a new address gets it scaled twice.
 - Later steps: copy the frame only at sceDisplaySetFrameBuf when the game flips regularly; copy through-mode vertices instead of the in-place marker (fails for 10/20-byte layouts).
 
-**Updated:** 2026-12-17 (dev15 built, not installed: composite A/B on Down + one-frame capture; next: install and test, TODO.md)
+**Updated:** 2026-12-17 (dev15 installed, untested: composite A/B on Down + one-frame capture; next: owner tests per TODO.md)
