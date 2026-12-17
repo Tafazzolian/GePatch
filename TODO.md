@@ -1,13 +1,7 @@
-dev17 installed 2026-12-17, untested (STATUS Last change). Send back `ux0:pspemu/ge_patch_dev.txt` plus photos; one boot per line below, about 1 min each.
+dev17 tested 2026-12-17 (STATUS Next 3 "dev17 result"); dev18 waits for the owner's choice (STATUS Next 3 "dev18 options"). Send back `ux0:pspemu/ge_patch_dev.txt` plus photos after each test.
 
-[owner] dev17 test (boot button held at launch until the game starts):
-1. Ridge Racers, D-pad **Down**: photo at the start line (compare `../vita-logs/2026-12-17l/173228.jpg`, slab from y≈395) and 2-3 in the race. Look for: the orange slab lower, smaller or gone; anything missing at the **top** of the screen (sky, bridge towers, roofs, tunnel ceilings); HUD and car as in dev16.
-2. Ridge Racers, D-pad **Right** (new: PSP res, looks like a Left boot): one race minute. Should look like a normal PSP-res game; garbage on screen = a write I missed (say so).
-3. Ridge Racers, D-pad **Up** or no button: one race minute (for the `walk` line at native res).
-4. Killzone, **Right** and **Down**, about 1 min in a mission each; LocoRoco **Down** 1 min. Down: anything missing near the top of the screen?
-5. Optional: LocoRoco Left, Killzone Left (completes the fps table).
-
-How to read it (agent): the boot line says `Right held, dry walk` or `y pivot 3048`; `stats … flips=` per 5 s (×0.2 = fps) Right vs Left vs Up; `walk t=… per flip a+b us, max c us` (walker + cache flush per frame; 16 700 us = one frame at 60).
+[owner] Still owed from the dev17 plan: LocoRoco with D-pad **Down**, about 1 min: anything missing near the top of the screen? (Needed before Down's Y pivot can become a default anywhere.) Optional: LocoRoco Left, and Killzone Left in the same mission as the dev17 Right/Down boots (fps table).
+[owner] The Vita's PS+START screenshots of the dev17 boots came out black (also happened 3 times before); if it happens again, a phone photo of the screen works.
 
 [owner] Filters (STATUS Open threads): try Adrenaline 8's built-in filters first (Sharp bilinear, Advanced AA, Scale2x) on Ridge Racers with an L boot; a new filter is a separate Vita-side project.
 [owner] Optional: an L-boot (no plugins) photo of the player car's rear window at the same spot as `152959.jpg`, to check whether dev14's noisy reflection is just the native resolution.
