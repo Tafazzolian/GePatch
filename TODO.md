@@ -1,10 +1,6 @@
-dev24 built and **installed** 2026-12-19 (read back, sha256 fdf78555…a5f0; dev23, never run, backed up to `../vita-backup/2026-12-19-dev23/`). [agent] After the test: copy `ux0:pspemu/ge_patch_dev.txt` (dev24 starts at line 10309), new `ux0:pspemu/ge_patch_shot_*.bin` (convert with `tools/shot2png.py`), any new `ge_patch_frame_*` files and Vita screenshots into `../vita-logs/<date>/`; read them with STATUS Next 3 "dev23" and "dev24".
+dev24 tested 2026-12-19 (log in `../vita-logs/2026-12-19b/`, results in STATUS Next 3 "dev24 result"). The device log has 12468 lines, so the next build starts at line 12469.
 
-[owner] dev24 test (hold the button(s) at launch until the game starts; same track each time; **R+△** = screenshot: hold R, press △; take 2-3 where the road or a wall turns see-through):
-1. Ridge Racers, **no button**, ~2 minutes: does the game feel smoother (no small hitch every few seconds)? Any freeze at the race start? Nitro as in dev22 (no flashing)?
-2. Ridge Racers, **Down+Left** (↙), ~1 minute: does anything near the camera look broken (the car or the close road vanishing, cut, or drawn through each other)? Is the see-through road/wall less, the same, or more than in 1? Screenshots at the same spots as in 1.
-3. Ridge Racers, **Down+Right** (↘), ~2 minutes, same track: nothing should look different from 1 (it is a speed measurement).
-4. Killzone and LocoRoco, each **no button** ~1 minute, then **Down** ~1 minute at the same place: is Down smoother? Anything missing or flickering with Down (HUD, menus, layers)? One R+△ screenshot per boot.
+[owner] Choose dev25 from STATUS Next 3 "dev25 options": P1 remove the sublist counter (recommended), P2 Down set as the no-button default for Killzone and LocoRoco with the old default on D-pad Right (recommended), P3 Down+Left/Down+Right back to plain Down, P4 L+R capture only in Ridge Racers.
 
 [owner] If the "GPU crash" at Adrenaline start comes back: try with PSVshell's Adrenaline profile set back to default (it reads as ARM 500 MHz); GePatch is not loaded at that point.
 [owner] Optional: LocoRoco Left, and Killzone Left in the same mission as the dev17 Right/Down boots (fps table).
