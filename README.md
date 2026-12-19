@@ -31,7 +31,7 @@ Test games so far: **Ridge Racers** (UCES-00002), **Killzone: Liberation** (UCUS
 
 At launch (hold until the game starts): **L** = no plugins (Adrenaline) · **D-pad Up** = upstream mode · **D-pad Down** = the experimental set (Ridge Racers gets it without a button) · **Down+Left / Down+Right** = the current build's variants (see `STATUS.md`) · **Left** = reference boot, nothing patched · **Right** = dry walk (measurement) · **□** = no log.
 
-In a game: **R+SELECT** = screenshot (`ux0:pspemu/ge_patch_shot_*.bin`, turned into PNG by `tools/shot2png.py`) · **L+R** = frame capture (experimental set only).
+In a game: **R+△** = screenshot (`ux0:pspemu/ge_patch_shot_*.bin`, turned into PNG by `tools/shot2png.py`) · **L+R** = frame capture (experimental set only).
 
 ## Credits and license
 
