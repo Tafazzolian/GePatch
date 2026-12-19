@@ -6,7 +6,7 @@ Test games so far: **Ridge Racers** (UCES-00002), **Killzone: Liberation** (UCUS
 
 ## How we work
 
-- One person owns the Vita and plays; an AI coding agent (Claude Code) reads the code, builds the plugin and reads the results. Nothing can be tested off the device, so every change is a numbered dev build (`dev1` … `dev23`) installed on the Vita over VitaShell's FTP, with the previous build backed up first.
+- One person owns the Vita and plays; an AI coding agent (Claude Code) reads the code, builds the plugin and reads the results. Nothing can be tested off the device, so every change is a numbered dev build (`dev1` … `dev26`) installed on the Vita over VitaShell's FTP, with the previous build backed up first.
 - Each build carries **diagnostics**: a log on the memory card (`ux0:pspemu/ge_patch_dev.txt`: frame rate, time spent walking the game's GE lists, drop counters, first-seen render targets and textures), frame captures (every draw of one frame) and, since dev23, screenshots of what the plugin shows. After a test the agent copies them back and reads them next to the tester's notes.
 - **Experiments go on boot buttons**, never silently into the default: holding a D-pad direction when a game starts picks the variant, so the default behaviour of games that already work stays as it was (rule since dev7: Killzone and LocoRoco must play as well as on `good-dev7`).
 - The tester decides each step: the agent writes the result of a build and proposes the next options with odds and risks; the next build contains only what was approved.
@@ -24,6 +24,7 @@ Test games so far: **Ridge Racers** (UCES-00002), **Killzone: Liberation** (UCUS
 
 ## Build and install
 
+- Ready-made: the latest stable build is the [`dev25` release](https://github.com/Tafazzolian/GePatch/releases/tag/dev25) (the prx tested on the device, with install steps and known limits). Newer `dev` builds are experiments until the tester confirms them.
 - `./build.sh` runs the host unit tests (`make test`) and builds `ge_patch_dev.prx` with [PSPDEV](https://github.com/pspdev/pspdev) (native if `psp-config` is on `PATH`, else the pinned Docker image).
 - Copy `ge_patch_dev.prx` to `ux0:pspemu/seplugins/` and enable it per game in `ux0:pspemu/seplugins/plugins.txt` (Adrenaline 8 ignores game.txt); see [`vita/plugins.txt`](vita/plugins.txt). Keep Adrenaline's "Force high memory layout" off: the plugin uses the RAM at `0x0A000000`.
 
