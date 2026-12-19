@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev23"
+#define GEPATCH_DEV_VERSION "dev24"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -216,6 +216,7 @@ static int rr_pending = 0;   // ...decided at the first list (disc0 isn't readab
 // black frames, dev22 result); the passes are always dropped (N3a).
 static u32 disp_addr[2];                  // the last two distinct buffers flipped
 static u32 flip_serial;                   // flips since boot
+static u32 last_flip_us;                  // dev24 (C1): time of the last flip
 static int copy_qid = -1;                 // queue id of the last frame copy
 // dev23 (G2d, Down+Left): near plane NEAR_PUSH times farther (dev20 x3 and
 // dev21 x10 changed nothing visible; x30 checks that the push reaches the
@@ -3126,7 +3127,10 @@ int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListAr
   if (state.has_draws && !dry_walk) {
     // dev18 (B1, Down): when the flip copy already took the last frame and
     // nothing was walked since, this copy would copy the same picture.
-    if (env_ram && !drawn_since_copy)
+    // dev24 (C1, Down): a game that flipped within the last 100 ms gets its
+    // copy at the flip only, so a frame drawn in 2-3 lists (Killzone,
+    // LocoRoco) is copied once, not once per list (STATUS open threads).
+    if (env_ram && (!drawn_since_copy || (u32)(sceKernelGetSystemTimeLow() - last_flip_us) < 100000))
       stats.copy_skips++;
     else
       copyFrameBuffer();
@@ -3321,7 +3325,7 @@ static __attribute__((noinline)) void reportStats(void) {
   logFlush();
 }
 
-// dev23: R+SELECT held in a game = screenshot of what GePatch shows: the
+// dev23: R+TRIANGLE (dev24; R+SELECT in dev23) held in a game = screenshot of what GePatch shows: the
 // native display copy (960x544 565) when it is on screen, else the buffer the
 // game flips (PSP res, its own format: Left/Right boots, movies). Raw pixels
 // after a 32-byte header ("GPSHOT1", w, h, stride, fmt, t); the agent turns
@@ -3336,8 +3340,8 @@ static __attribute__((noinline)) int shotHeld(void) {
   int k1 = pspSdkSetK1(0);
   int r = sceCtrlPeekBufferPositive(&pad, 1);
   pspSdkSetK1(k1);
-  return r > 0 && (pad.Buttons & (PSP_CTRL_RTRIGGER | PSP_CTRL_SELECT)) ==
-                      (PSP_CTRL_RTRIGGER | PSP_CTRL_SELECT);
+  return r > 0 && (pad.Buttons & (PSP_CTRL_RTRIGGER | PSP_CTRL_TRIANGLE)) ==
+                      (PSP_CTRL_RTRIGGER | PSP_CTRL_TRIANGLE);
 }
 
 static __attribute__((noinline)) void shotWrite(void *topaddr, int bufferwidth, int pixelformat) {
@@ -3406,6 +3410,7 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
 
   stats.flips++;
   flip_serial++;
+  last_flip_us = sceKernelGetSystemTimeLow();
   if (((u32)topaddr & 0x0fffffff) && ((u32)topaddr & 0x0fffffff) != disp_addr[0]) {
     disp_addr[1] = disp_addr[0];
     disp_addr[0] = (u32)topaddr & 0x0fffffff;
