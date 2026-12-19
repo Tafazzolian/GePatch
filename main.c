@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev24"
+#define GEPATCH_DEV_VERSION "dev25"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -204,7 +204,6 @@ static u32 max_row = HEIGHT - 1;
 // the native screen sits higher in the 4096-px drawing space, more room
 // below it (guard-band theory for Ridge Racers' orange slab).
 static int pivot_y = PIVOT;
-static int down_variant = 0; // dev22: 2 Down+Right (N3b, real nitro filter)
 static int rr_default = 0;   // dev21 (R1b): Ridge Racers (UCES-00002) got the Down set without a button
 static int rr_pending = 0;   // ...decided at the first list (disc0 isn't readable in module_start)
 // dev22 (N3a/N3b, Down set): Ridge Racers' nitro filter is 8 full-screen 2D
@@ -218,12 +217,9 @@ static u32 disp_addr[2];                  // the last two distinct buffers flipp
 static u32 flip_serial;                   // flips since boot
 static u32 last_flip_us;                  // dev24 (C1): time of the last flip
 static int copy_qid = -1;                 // queue id of the last frame copy
-// dev23 (G2d, Down+Left): near plane NEAR_PUSH times farther (dev20 x3 and
-// dev21 x10 changed nothing visible; x30 checks that the push reaches the
-// screen at all). dev23 (Q2, Down+Right): walker section timers off.
-static int near_push = 0;
-#define NEAR_PUSH 30.0f
-static int walk_timers = 1;
+// dev25: the near-plane push (G2d) and the timer switch (Q2) are gone
+// (dev24 result); Down+Left and Down+Right are plain Down.
+static int old_default = 0; // dev25 (P2): D-pad Right = the dev7 rules, no Down set
 
 // dev17: D-pad Right = dry walk, the frame-rate split (STATUS Next 3). The
 // GE hooks walk every list with the default rules, but nothing is written
@@ -323,13 +319,6 @@ static struct {
   u32 walk_max;   // ...largest walker + flush time between two flips
   u32 copy_skips; // dev18 (B1, Down): EnQueue copies skipped, nothing drawn since the last copy
   u32 nop_disp;   // dev22 (N3a): previous-frame passes dropped
-  u32 near_set;   // dev23 (G2d): projection matrices pushed
-  u32 near_resent;// ...re-sent words that already held our value
-  u32 near_skip;  // ...matrices left alone (not a w = -z perspective, or far too close)
-  u32 calls;      // dev23 (Q3): CALLs followed
-  u32 sub_words;  // ...words walked inside CALLed sublists
-  u32 sub_same;   // ...sublists that returned with the same words as their last walk
-  u32 sub_same_words; // ...their words
   u32 vbl_us;     // dev18 (S2): time in sceDisplayWaitVblank*
   u32 vbl_calls;
   u32 sync_us;    // ...time in sceGeDrawSync/sceGeListSync
@@ -2166,6 +2155,12 @@ static __attribute__((noinline)) void capWrite(void) {
 // boot, released in between), e.g. during Ridge Racers' nitro bloom.
 // Checked every 8th flip; files ..._lr1.txt to _lr3.txt.
 
+// dev25 (P4): frame captures (L+R and the automatic one) only in Ridge
+// Racers: LocoRoco jumps with L+R, and the Down set is now every test game's default.
+static __attribute__((noinline)) int capGame(void) {
+  return game_id[0] && strcmp(game_id, "UCES-00002") == 0;
+}
+
 static __attribute__((noinline)) int lrHeld(void) {
   SceCtrlData pad;
   int k1 = pspSdkSetK1(0);
@@ -2179,7 +2174,7 @@ static void capFlip(void) {
   static u32 polls;
   if (!diag_enabled)
     return;
-  if (env_ram && cap_state != 1 && cap_lr < 3 && (++polls & 7) == 0) {
+  if (env_ram && capGame() && cap_state != 1 && cap_lr < 3 && (++polls & 7) == 0) {
     int held = lrHeld();
     if (held && !cap_lr_held) {
       cap_lr++;
@@ -2216,82 +2211,6 @@ static __attribute__((noinline)) int dispPass(u32 a) {
   return 0;
 }
 
-// dev20 (G2a) / dev23 (G2d, Down+Left): move the near plane of a perspective
-// projection NEAR_PUSH times farther, far unchanged, so triangles reaching in
-// front of the camera get clipped (or depth-clamped) at the near plane instead
-// of being discarded for leaving the 4096-px drawing space (PPSSPP's rule).
-// Matrix layout as PPSSPP reads it: z = ... z*m[10] + m[14], w = ... z*m[11] + m[15].
-static u32 proj_m[16];
-static u32 proj_i;
-static u32 *proj_addr10, *proj_addr14;
-
-static __attribute__((noinline)) void nearPush(void) {
-  float m10, m14, n, f, nn;
-  u32 w10, w14;
-
-  if (!proj_addr10 || !proj_addr14 || proj_m[11] != 0xbf8000 || proj_m[15] != 0) {
-    stats.near_skip++;
-    return;
-  }
-  m10 = f24ToFloat(proj_m[10]);
-  m14 = f24ToFloat(proj_m[14]);
-  if (!(m10 < -1.0f) || !(m14 < 0.0f)) {
-    stats.near_skip++;
-    return;
-  }
-  n = m14 / (m10 - 1.0f);
-  f = m14 / (m10 + 1.0f);
-  nn = n * NEAR_PUSH;
-  if (!(f > nn * 2.0f)) {
-    stats.near_skip++;
-    return;
-  }
-  w10 = (GE_CMD_PROJMATRIXDATA << 24) | floatToF24(-(f + nn) / (f - nn));
-  w14 = (GE_CMD_PROJMATRIXDATA << 24) | floatToF24(-2.0f * f * nn / (f - nn));
-  if (*proj_addr10 == ((GE_CMD_PROJMATRIXDATA << 24) | proj_m[10]))
-    patchStore(patch_table, (u32)proj_addr10, w10, *proj_addr10, patch_clock);
-  if (*proj_addr14 == ((GE_CMD_PROJMATRIXDATA << 24) | proj_m[14]))
-    patchStore(patch_table, (u32)proj_addr14, w14, *proj_addr14, patch_clock);
-  PUT(proj_addr10, w10);
-  PUT(proj_addr14, w14);
-  stats.near_set++;
-}
-
-// A projection word this plugin rewrote and the game re-sent unchanged:
-// returns the game's original data, so nearPush sees the real matrix.
-static __attribute__((noinline)) u32 projOriginal(u32 *addr, u32 op) {
-  PatchEntry *e = patchLookup(patch_table, (u32)addr);
-  if (e && e->written == op) {
-    stats.near_resent++;
-    return e->original & 0xffffff;
-  }
-  return op & 0xffffff;
-}
-
-// dev23 (Q3, the Down set, log only): words walked inside CALLed sublists,
-// and sublists that come back with the same words as at their last walk
-// (address, length and a running sum per nesting level). Says whether
-// skipping unchanged static sublists could save the walker time.
-#define SUB_LEVELS 8
-#define SUB_TABLE 256
-static int sub_d;
-static u32 sub_sum[SUB_LEVELS], sub_len[SUB_LEVELS], sub_target[SUB_LEVELS];
-static u32 sub_tab_addr[SUB_TABLE], sub_tab_sum[SUB_TABLE], sub_tab_len[SUB_TABLE];
-
-static __attribute__((noinline)) void subReturn(void) {
-  u32 a = sub_target[sub_d], i = (a >> 2) & (SUB_TABLE - 1);
-
-  if (sub_tab_addr[i] == a && sub_tab_sum[i] == sub_sum[sub_d] && sub_tab_len[i] == sub_len[sub_d]) {
-    stats.sub_same++;
-    stats.sub_same_words += sub_len[sub_d];
-  } else {
-    sub_tab_addr[i] = a;
-    sub_tab_sum[i] = sub_sum[sub_d];
-    sub_tab_len[i] = sub_len[sub_d];
-  }
-  sub_d--;
-}
-
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
 void patchGeList(u32 *list, u32 *stall) {
   if (videoPlaybackActive()) {
@@ -2310,7 +2229,6 @@ void patchGeList(u32 *list, u32 *stall) {
   u32 walk_t0 = sceKernelGetSystemTimeLow();
 
   walk_id++;
-  sub_d = 0;
   for (; list && (!stall || (stall && list != stall)); list++) {
     // if (checkAddress((u32)list) < 0)
       // goto finish;
@@ -2321,11 +2239,6 @@ void patchGeList(u32 *list, u32 *stall) {
     if (sec_kind)
       secClose();
     stats.words++;
-    if (sub_d && env_ram) {
-      sub_sum[sub_d] = sub_sum[sub_d] * 33 + op;
-      sub_len[sub_d]++;
-      stats.sub_words++;
-    }
     u32 cmd = op >> 24;
     u32 data = op & 0xffffff;
 
@@ -2364,29 +2277,8 @@ void patchGeList(u32 *list, u32 *stall) {
           // list += 16;
         // break;
 
-      // dev23 (G2d): the projection is tracked again for the near-plane push.
-      case GE_CMD_PROJMATRIXNUMBER:
-        proj_i = data & 15;
-        proj_addr10 = proj_addr14 = 0;
-        break;
+      // dev19 (D1): matrix words counted (dev25: near-plane push removed).
       case GE_CMD_PROJMATRIXDATA:
-      {
-        u32 idx = proj_i & 15;
-        stats.mtx_words++;
-        if (!near_push)
-          break;
-        if (idx == 10 || idx == 14)
-          data = projOriginal(list, op);
-        proj_m[idx] = data;
-        if (idx == 10)
-          proj_addr10 = list;
-        else if (idx == 14)
-          proj_addr14 = list;
-        proj_i++;
-        if (idx == 15)
-          nearPush();
-        break;
-      }
       case GE_CMD_BONEMATRIXDATA:
       case GE_CMD_WORLDMATRIXDATA:
       case GE_CMD_VIEWMATRIXDATA:
@@ -2423,12 +2315,6 @@ void patchGeList(u32 *list, u32 *stall) {
         if (push(stack_entry) == 0) {
           list = (u32 *)(state.address - 4);
           state.hw_depth++;
-          stats.calls++;
-          if (env_ram && sub_d < SUB_LEVELS - 1) {
-            sub_d++;
-            sub_sum[sub_d] = sub_len[sub_d] = 0;
-            sub_target[sub_d] = state.address;
-          }
           if (env_ram && inEnvCopyPool(state.address))
             envs.runs[envCopyIsPost((u32 *)state.address)]++;
         } else {
@@ -2451,8 +2337,6 @@ void patchGeList(u32 *list, u32 *stall) {
         // Ignore returns when the stack is empty
         stack_entry = pop();
         if (stack_entry) {
-          if (sub_d)
-            subReturn();
           list = stack_entry->list;
           state.offset = stack_entry->offset;
           state.hw_depth = stack_entry->hw;
@@ -2611,7 +2495,7 @@ void patchGeList(u32 *list, u32 *stall) {
         if (state.ignore_framebuf || (!disp_keep && state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
           if (state.ignore_framebuf) {
             stats.nop_fb++;
-            if (!cap_seen) {
+            if (!cap_seen && capGame()) {
               cap_seen = 1;
               cap_arm_t = diagNow() + CAP_DELAY;
             }
@@ -2639,8 +2523,7 @@ void patchGeList(u32 *list, u32 *stall) {
         if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH) {
           u16 count = data & 0xffff;
 
-          if (walk_timers)
-            secOpen(1);
+          secOpen(1);
 
           stats.through++;
 
@@ -3036,8 +2919,7 @@ exit_loop:
       case GE_CMD_REGION2:
       case GE_CMD_SCISSOR1:
       case GE_CMD_SCISSOR2:
-        if (walk_timers)
-          secOpen(2);
+        secOpen(2);
         patchScreenCommand(list, cmd, data);
         break;
 
@@ -3195,7 +3077,9 @@ static __attribute__((noinline)) void rrCheck(void) {
   int ok = readBootGameId();
   pspSdkSetK1(k1);
   rr_pending = 0;
-  if (ok && strcmp(game_id, "UCES-00002") == 0) {
+  // dev25 (P2): Killzone and LocoRoco too (owner prefers them with Down).
+  if (ok && (strcmp(game_id, "UCES-00002") == 0 || strcmp(game_id, "UCUS-98646") == 0 ||
+             strcmp(game_id, "UCES-00304") == 0)) {
     downSetup();
     rr_default = 1;
     boot_kind = "default";
@@ -3242,13 +3126,9 @@ static __attribute__((noinline)) void reportDev16(void) {
       (unsigned int)stats.nop_clut, (unsigned int)stats.copy_skips);
 }
 
-// dev23: N3a drops, sublist share (Q3), near-plane push (G2d), per 5 s.
+// dev22/25: N3a drops per 5 s (Down set).
 static __attribute__((noinline)) void reportDev23(void) {
-  log("dev23 t=%u disp drops=%u; sub words=%u of %u, calls=%u, same=%u (%u words); near set=%u resent=%u skip=%u\n",
-      (unsigned int)diagNow(), (unsigned int)stats.nop_disp, (unsigned int)stats.sub_words,
-      (unsigned int)stats.words, (unsigned int)stats.calls, (unsigned int)stats.sub_same,
-      (unsigned int)stats.sub_same_words, (unsigned int)stats.near_set, (unsigned int)stats.near_resent,
-      (unsigned int)stats.near_skip);
+  log("dev25 t=%u disp drops=%u\n", (unsigned int)diagNow(), (unsigned int)stats.nop_disp);
 }
 
 // dev17 (S1): the walker's own time on every boot that walks lists; per
@@ -3618,31 +3498,13 @@ int module_start(SceSize args, void *argp) {
     sceKernelIcacheClearAll();
     return 0;
   }
-  // dev17: D-pad Right = dry walk (see dry_walk): list hooks and the flip
-  // counter only. No VRAM hooks (the game keeps real VRAM: PSP res), no
-  // movie hooks, no frame copy.
+  // dev25 (P2): D-pad Right = the old default (dev7 rules, no Down set),
+  // for A/B and as the fallback. dev17's dry walk is retired (its question
+  // was answered in dev17); dry_walk stays 0.
   if ((pad.Buttons & PSP_CTRL_RIGHT) && !(pad.Buttons & PSP_CTRL_DOWN) && sceKernelInitApitype() < 0x200) {
-    dry_walk = 1;
+    old_default = 1;
     boot_kind = "right";
-    log("GePatchDev %s: Right held, dry walk (default rules, nothing written or copied, PSP res), flips counted\n",
-        GEPATCH_DEV_VERSION);
-    _sceGeGetList = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x67B01D8E);
-    _sceGeListUpdateStallAddr = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xE0D68148);
-    _sceGeListEnQueue = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0xAB49E76A);
-    _sceGeListEnQueueHead = (void *)FindProc("sceGE_Manager", "sceGe_driver", 0x1C0D95A6);
-    _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
-    patchSyscall("sceGeListUpdateStallAddr", (void *)_sceGeListUpdateStallAddr, sceGeListUpdateStallAddrPatched);
-    patchSyscall("sceGeListEnQueue", (void *)_sceGeListEnQueue, sceGeListEnQueuePatched);
-    patchSyscall("sceGeListEnQueueHead", (void *)_sceGeListEnQueueHead, sceGeListEnQueueHeadPatched);
-    patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufCounted);
-    installWaitHooks();
-    if (!_sceGeGetList)
-      log("hook MISSING sceGeGetList (stall updates not walked)\n");
-    sceKernelDcacheWritebackInvalidateAll();
-    sceKernelIcacheClearAll();
-    return 0;
   }
-
   if (pad.Buttons & PSP_CTRL_UP) {
     fixes_enabled = 0;
     upstream_screen = 1;
@@ -3662,20 +3524,9 @@ int module_start(SceSize args, void *argp) {
   if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     downSetup();
     boot_kind = "down";
-    // dev23: Down+Left = near plane x30 (G2d), Down+Right = walker section
-    // timers off (Q2).
-    if ((pad.Buttons & (PSP_CTRL_DOWN | PSP_CTRL_LEFT)) == (PSP_CTRL_DOWN | PSP_CTRL_LEFT)) {
-      near_push = 1;
-      down_variant = 1;
-      boot_kind = "downleft";
-    } else if ((pad.Buttons & (PSP_CTRL_DOWN | PSP_CTRL_RIGHT)) == (PSP_CTRL_DOWN | PSP_CTRL_RIGHT)) {
-      walk_timers = 0;
-      down_variant = 2;
-      boot_kind = "downright";
-    }
-  } else if (fixes_enabled && !upstream_screen) {
-    // dev21 (R1b): Ridge Racers gets the Down set without a button, decided
-    // at the first list; Killzone and LocoRoco keep the dev7 behaviour.
+  } else if (fixes_enabled && !upstream_screen && !old_default) {
+    // dev21 (R1b) / dev25 (P2): the three test games get the Down set without
+    // a button, decided at the first list by game ID.
     rr_pending = 1;
   }
   log("GePatchDev %s loaded, apitype 0x%x, drop %s, screen %s, video %s, log+rt %s, envmap %s\n",
@@ -3684,9 +3535,7 @@ int module_start(SceSize args, void *argp) {
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, 1 copy per frame" : "off");
   if (env_ram)
-    log("down variant: y pivot %d%s, cpu %u MHz at boot\n", pivot_y,
-        down_variant == 1 ? ", near plane x30 (down+left)" : down_variant == 2 ? ", walker timers off (down+right)" : "",
-        (unsigned int)sctrlHENGetSpeed());
+    log("down set: y pivot %d, cpu %u MHz at boot\n", pivot_y, (unsigned int)sctrlHENGetSpeed());
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
