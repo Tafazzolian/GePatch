@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev25"
+#define GEPATCH_DEV_VERSION "dev26"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -330,8 +330,9 @@ static struct {
   u32 scr_us;     // ...time in screen words (viewport/offset/region/scissor)
 } stats;
 
-// dev19 (D1): a timed walker section stays open until the next list word
-// (or the end of the walk), so a section needs no code at each of its exits.
+// dev19 (D1): timed walker sections. dev26 (W1): each section is closed at
+// the end of its own case (2D draw: after the PRIM case's do-while, which
+// every exit leaves), not by a check at every list word.
 // Statics, not locals: the walker's stack frame stays as it was.
 static u32 sec_t0;
 static int sec_kind; // 0 none, 1 2D draw, 2 screen word
@@ -1869,8 +1870,9 @@ static __attribute__((noinline)) void ordFlush(void) {
 
 // ---- dev15: one-frame draw capture and the glow texture (STATUS Next 3) ----
 // Ridge Racers' glow/HUD ghost: which draws make the orange slab, the boxed
-// POSITION panel and the missing HUD. Once, at the first flip CAP_DELAY s
-// after the first draw to an IGNORED target, one frame is recorded: every
+// POSITION panel and the missing HUD. At the flip after L+R (dev21; the
+// automatic capture 35 s after the first draw to an IGNORED target was
+// removed in dev26, A1: its diagnosis is finished), one frame is recorded: every
 // target switch and clear, every 2D draw, and every draw after the first
 // alpha/stencil-only clear (C2), except (dev15b, to save memory) kept 3D
 // draws before the first switch to an IGNORED target after C2 (the main
@@ -1884,7 +1886,6 @@ static __attribute__((noinline)) void ordFlush(void) {
 // guard left alone; dev15's glow texture tracker is gone (it picked the
 // luminance target, not the composite's texture).
 #define CAP_PREFIX "ms0:/ge_patch_frame_"
-#define CAP_DELAY 35
 #define CAP_WORDS 12
 #define CAP_MAX 360 // 16.9 KB (dev15b: 400 x 11 words; dev15c captures used ~200)
 #define CAP_SPECIAL_MAX 64
@@ -2155,8 +2156,8 @@ static __attribute__((noinline)) void capWrite(void) {
 // boot, released in between), e.g. during Ridge Racers' nitro bloom.
 // Checked every 8th flip; files ..._lr1.txt to _lr3.txt.
 
-// dev25 (P4): frame captures (L+R and the automatic one) only in Ridge
-// Racers: LocoRoco jumps with L+R, and the Down set is now every test game's default.
+// dev25 (P4): frame captures only in Ridge Racers: LocoRoco jumps with L+R,
+// and the Down set is now every test game's default. dev26 (A1): L+R only.
 static __attribute__((noinline)) int capGame(void) {
   return game_id[0] && strcmp(game_id, "UCES-00002") == 0;
 }
@@ -2227,6 +2228,7 @@ void patchGeList(u32 *list, u32 *stall) {
   StackEntry *stack_entry;
   StackEntry stack_entry_buf;
   u32 walk_t0 = sceKernelGetSystemTimeLow();
+  u32 words = 0; // dev26 (W1): added to stats.words once per walk
 
   walk_id++;
   for (; list && (!stall || (stall && list != stall)); list++) {
@@ -2236,15 +2238,13 @@ void patchGeList(u32 *list, u32 *stall) {
     u32 *current = list;
     u32 op = *list;
 
-    if (sec_kind)
-      secClose();
-    stats.words++;
+    // dev26 (W1): per-word work kept to the counter and one register store;
+    // sections and the capture box close in their own cases, state.ge_cmd
+    // is written only for the words read from it (case below).
+    words++;
     u32 cmd = op >> 24;
     u32 data = op & 0xffffff;
 
-    if (cap_open >= 0)
-      capClose();
-    state.ge_cmd[cmd] = data;
     ge_shadow[cmd] = data;
     if (CAR_DIAG && cmd == GE_CMD_LOADCLUT)
       diagClutLoad(data);
@@ -2467,8 +2467,10 @@ void patchGeList(u32 *list, u32 *stall) {
         break;
       }
 
+      // dev26 (W1): every exit of the PRIM body leaves the do-while, so the
+      // 2D section and the capture box (read after scaling) close once here.
       case GE_CMD_PRIM:
-      {
+      do {
         state.has_draws = 1;
         drawn_since_copy = 1;
         if (ord_state == 2)
@@ -2495,10 +2497,6 @@ void patchGeList(u32 *list, u32 *stall) {
         if (state.ignore_framebuf || (!disp_keep && state.ignore_texture && state.ge_cmd[GE_CMD_TEXTUREMAPENABLE])) {
           if (state.ignore_framebuf) {
             stats.nop_fb++;
-            if (!cap_seen && capGame()) {
-              cap_seen = 1;
-              cap_arm_t = diagNow() + CAP_DELAY;
-            }
           } else {
             stats.nop_tex++;
             if (state.ignore_inherited)
@@ -2659,7 +2657,24 @@ exit_loop:
         }
 
         break;
-      }
+      } while (0);
+        if (sec_kind)
+          secClose();
+        if (cap_open >= 0)
+          capClose();
+        break;
+
+      // dev26 (W1): the per-list copy (state.ge_cmd, cleared at every
+      // EnQueue) is kept only for the words read from it.
+      case GE_CMD_TEXTUREMAPENABLE:
+      case GE_CMD_TEXFORMAT:
+      case GE_CMD_TRANSFERSRC:
+      case GE_CMD_TRANSFERSRCW:
+      case GE_CMD_TRANSFERDST:
+      case GE_CMD_TRANSFERDSTW:
+      case GE_CMD_TRANSFERSIZE:
+        state.ge_cmd[cmd] = data;
+        break;
 
       // Patch GE commands
 
@@ -2921,6 +2936,7 @@ exit_loop:
       case GE_CMD_SCISSOR2:
         secOpen(2);
         patchScreenCommand(list, cmd, data);
+        secClose(); // dev26 (W1)
         break;
 
       default:
@@ -2932,8 +2948,7 @@ exit_loop:
   }
 
 finish:
-  if (sec_kind)
-    secClose();
+  stats.words += words;
   {
     u32 t1 = sceKernelGetSystemTimeLow(), t2;
     sceKernelDcacheWritebackInvalidateAll();
