@@ -2,7 +2,8 @@
 
 Personal hobby fork of TheOfficialFloW/GePatch (GPL v2) for the owner's PS Vita (Adrenaline). Global rules: `~/Documents/Personal/AGENTS.md`. No HQ/INBOX notes for this one (owner's decision for home-folder side tasks).
 
-- `master` = upstream v0.2 + "Add button bypass" (untouched). Work happens on `dev`; `git diff master` is the whole change. No remote of our own yet: commit, don't push.
+- `master` = upstream v0.2 + "Add button bypass" (untouched). Work happens on `dev`; `git diff master` is the whole change.
+- Remotes (since 2026-12-19): `origin` = github.com/Tafazzolian/GePatch, **public** (owner's request), default branch `dev`; `upstream` = TheOfficialFloW/GePatch. Commit and push `dev` after every build or milestone. Public repo: no personal data in files or commits (commits use the GitHub noreply address); device logs, backups and photos stay outside the repo (`../vita-logs`, `../vita-backup`). README.md explains the fork and the way of working for visitors; keep its "What changed" section current at milestones.
 - Neighbours in `~/Documents/Personal/gepatch/`: `gepatch-movie/` (cutscene fork, ported here), `Adrenaline/` (isage's v8, for reference: it reads `DRAW_NATIVE` and shows `0x0A400000`).
 
 ## Build and test
