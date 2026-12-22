@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev28"
+#define GEPATCH_DEV_VERSION "dev29"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -2213,6 +2213,18 @@ static void capFlip(void) {
 
 static int (*_sceGeListSync)(int, int); // defined with the wait-timer hooks
 
+// dev29 (N5): the first time the walker keeps the game's target at the
+// native pair inside an env-copy sublist.
+static __attribute__((noinline)) void n5Note(u32 kept) {
+  static int logged = 0;
+
+  if (!logged) {
+    logged = 1;
+    log("dev29 t=%u native pair in env-copy sublist: target kept at %08x (N5)\n", (unsigned int)diagNow(),
+        (unsigned int)kept);
+  }
+}
+
 // dev22 (N3a): a pass sampling the previous display buffer is dropped
 // (dev23: N3b's fill removed). Returns 0 = drop.
 static __attribute__((noinline)) int dispPass(u32 a) {
@@ -2751,7 +2763,16 @@ exit_loop:
           int env = env_ram && fbp == ENV_FBP && pitch == ENV_W;
           int was_env = env_now;
 
-          state.framebuf = FAKE_VRAM | fbp;
+          // dev29 (N5): GePatch's own native pair (offset 000000, width
+          // 960), met again inside an env-copy sublist (envCopySwap copies
+          // the rewritten pair there), reads as display buffer A whatever
+          // the game's target is. Taking it made N3a keep Ridge Racers'
+          // nitro passes in frames drawn into buffer B (dark flicker, dev28
+          // nitro captures). Keep the game's own target instead.
+          if (env_ram && inEnvCopyPool((u32)state.framebufptr_addr) && inEnvCopyPool((u32)state.framebufwidth_addr))
+            n5Note(state.framebuf);
+          else
+            state.framebuf = FAKE_VRAM | fbp;
 
           if (env) {
             PUT(state.framebufptr_addr, (GE_CMD_FRAMEBUFPTR << 24) | ENV_FBP);
