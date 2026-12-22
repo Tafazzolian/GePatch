@@ -19,7 +19,12 @@ static float pixel(float scale, float center, unsigned int offset16, float ndc) 
   return scale * ndc + center - offset16 / 16.0f;
 }
 
-static void reset(void) { memset(table, 0, sizeof(table)); }
+static void reset(void) {
+  memset(table, 0, sizeof(table));
+  memset(patch_victims, 0, sizeof(patch_victims));
+  screen_victim_hits = 0;
+  screen_victim_skip = 0;
+}
 
 static void test_f24(void) {
   float v[] = { 240.0f, -136.0f, 2048.0f, 0.5f, 1808.0f };
@@ -384,7 +389,44 @@ static void test_vertex_guard(void) {
   CHECK(vertSeen(vtable, 0x09000000 + VERT_TABLE_SIZE * 4, 101, 31) == 1, "others kept");
 }
 
+/* dev27: a scaled word whose entry was evicted, re-sent unchanged. */
+static void test_victims(void) {
+  unsigned int i, out, first, again;
+  unsigned int addr0 = 0x08800000, stride = PATCH_TABLE_SIZE << 2; /* all collide */
+  int skip;
+  for (skip = 0; skip <= 1; skip++) {
+    reset();
+    screen_victim_skip = skip;
+    scaleScreenWord(table, 0, addr0, word(GE_CMD_VIEWPORTXSCALE, f24(240.0f)), &out);
+    first = out;
+    CHECK(f24ToFloat(first & 0xffffff) == 480.0f, "first scaling 240 -> 480");
+    /* Newer colliding words push addr0 (the oldest) out of its probe run. */
+    for (i = 1; i <= PATCH_TABLE_PROBES; i++)
+      scaleScreenWord(table, i, addr0 + i * stride, word(GE_CMD_SCISSOR1, 1), &out);
+    CHECK(patchLookup(table, addr0) == 0, "addr0 evicted (skip=%d)", skip);
+    /* The list comes back with our word in it. */
+    int r = scaleScreenWord(table, 20, addr0, first, &again);
+    CHECK(screen_victim_hits == 1, "victim hit counted (skip=%d, got %u)", skip, screen_victim_hits);
+    if (skip) {
+      CHECK(r == SCREEN_RESENT && again == first, "skip: word left as is");
+      CHECK(patchLookup(table, addr0) && patchLookup(table, addr0)->original == word(GE_CMD_VIEWPORTXSCALE, f24(240.0f)),
+            "skip: entry back with the game's original");
+    } else {
+      CHECK(r != SCREEN_RESENT && f24ToFloat(again & 0xffffff) == 960.0f, "count only: scaled twice as before (240 -> 960)");
+    }
+    /* A fresh word from the game at that address is no victim. */
+    reset();
+    screen_victim_skip = skip;
+    scaleScreenWord(table, 0, addr0, word(GE_CMD_VIEWPORTXSCALE, f24(240.0f)), &out);
+    for (i = 1; i <= PATCH_TABLE_PROBES; i++)
+      scaleScreenWord(table, i, addr0 + i * stride, word(GE_CMD_SCISSOR1, 1), &out);
+    scaleScreenWord(table, 20, addr0, word(GE_CMD_VIEWPORTXSCALE, f24(120.0f)), &again);
+    CHECK(screen_victim_hits == 0 && f24ToFloat(again & 0xffffff) == 240.0f, "fresh word scaled, no hit (skip=%d)", skip);
+  }
+}
+
 int main(void) {
+  test_victims();
   test_vertex_guard();
   test_f24();
   test_max_y();

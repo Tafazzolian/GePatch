@@ -148,6 +148,28 @@ typedef struct {
 #define PATCH_TABLE_MASK (PATCH_TABLE_SIZE - 1)
 #define PATCH_TABLE_PROBES 8
 
+/* dev27: an evicted entry moves to a small direct-mapped victim table, so a
+ * word we scaled whose entry was evicted is recognised when its list comes
+ * back unchanged (it would otherwise be scaled a second time: a viewport
+ * doubled twice). Always counted (screen_victim_hits); with
+ * screen_victim_skip set (the Down+Right boot) the word is left as is, like
+ * a table hit, and its entry goes back into the table. */
+typedef struct {
+  unsigned int addr;
+  unsigned int written;
+  unsigned int original;
+} PatchVictim;
+
+#define PATCH_VICTIM_BITS 9
+#define PATCH_VICTIM_SIZE (1u << PATCH_VICTIM_BITS)
+static PatchVictim patch_victims[PATCH_VICTIM_SIZE];
+static unsigned int screen_victim_hits;
+static int screen_victim_skip;
+
+static inline PatchVictim *patchVictim(unsigned int addr) {
+  return &patch_victims[((addr >> 2) * 2654435761u) >> (32 - PATCH_VICTIM_BITS)];
+}
+
 static inline PatchEntry *patchLookup(PatchEntry *table, unsigned int addr) {
   unsigned int h = (addr >> 2) & PATCH_TABLE_MASK;
   unsigned int i;
@@ -180,6 +202,10 @@ static inline int patchStore(PatchEntry *table, unsigned int addr, unsigned int 
     }
   }
   if (i == PATCH_TABLE_PROBES) {
+    PatchVictim *v = patchVictim(victim->addr);
+    v->addr = victim->addr;
+    v->written = victim->written;
+    v->original = victim->original;
     e = victim;
     evicted = 1;
   }
@@ -214,6 +240,19 @@ static inline int scaleScreenWordPivot(PatchEntry *table, unsigned int clock, un
     e->stamp = clock;
     *out = word;
     return SCREEN_RESENT;
+  }
+  if (!e) {
+    PatchVictim *v = patchVictim(addr);
+    if (v->addr == addr && v->written == word) {
+      unsigned int original = v->original;
+      screen_victim_hits++;
+      v->addr = 0;
+      if (screen_victim_skip) {
+        patchStore(table, addr, word, original, clock);
+        *out = word;
+        return SCREEN_RESENT;
+      }
+    }
   }
 
   switch (cmd) {

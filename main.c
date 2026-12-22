@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev26"
+#define GEPATCH_DEV_VERSION "dev27"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -1429,6 +1429,17 @@ static void upstreamScreenCommand(u32 *list, u32 cmd, u32 data) {
   }
 }
 
+// dev27: the first patch-table victim hits of a boot (scale.h): a word we
+// scaled, whose entry was evicted, came back in an unchanged list.
+static __attribute__((noinline)) void victimLog(u32 *list, unsigned int word, int result) {
+  static int n = 0;
+  if (n >= 12)
+    return;
+  n++;
+  log("dev27 t=%u victim %d: list %08x word %08x %s\n", (unsigned int)diagNow(), n, (unsigned int)list, word,
+      result == SCREEN_RESENT ? "left as is (Down+Right)" : "scaled again");
+}
+
 static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
   unsigned int word = *list;
 
@@ -1461,7 +1472,10 @@ static void patchScreenCommand(u32 *list, u32 cmd, u32 data) {
 
   if (env_ram && axis >= 0)
     ofs_game[axis] = screenOriginal(patch_table, (u32)list, word) & 0xffff;
+  unsigned int vhits = screen_victim_hits;
   result = scaleScreenWordPivot(patch_table, patch_clock, (u32)list, word, max_row, pivot_y, &new_word);
+  if (screen_victim_hits != vhits)
+    victimLog(list, word, result);
   if (env_ram && axis >= 0)
     ofs_cur[axis] = new_word & 0xffff;
 
@@ -3206,6 +3220,11 @@ static __attribute__((noinline)) void reportStats(void) {
       (unsigned int)stats.screen, (unsigned int)stats.resent, (unsigned int)stats.evict,
       (unsigned int)stats.copies, (unsigned int)stats.flips, (unsigned int)stats.overflow,
       video_active);
+  // dev27: only windows with patch-table victim hits get a line.
+  if (screen_victim_hits)
+    log("dev27 t=%u screen victims=%u (%s)\n", (unsigned int)diagNow(), screen_victim_hits,
+        screen_victim_skip ? "left as is" : "scaled again");
+  screen_victim_hits = 0;
   envReport();
   if (env_ram)
     reportDev16();
@@ -3539,6 +3558,16 @@ int module_start(SceSize args, void *argp) {
   if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     downSetup();
     boot_kind = "down";
+    // dev27: Down+Left = the Down set with dev16's Y pivot 2048 (LocoRoco's
+    // vanishing background vs the 4096-px discard at the top edge);
+    // Down+Right = patch-table victims left as is (scale.h).
+    if (pad.Buttons & PSP_CTRL_LEFT) {
+      pivot_y = PIVOT;
+      boot_kind = "downleft";
+    } else if (pad.Buttons & PSP_CTRL_RIGHT) {
+      screen_victim_skip = 1;
+      boot_kind = "downright";
+    }
   } else if (fixes_enabled && !upstream_screen && !old_default) {
     // dev21 (R1b) / dev25 (P2): the three test games get the Down set without
     // a button, decided at the first list by game ID.
@@ -3550,7 +3579,8 @@ int module_start(SceSize args, void *argp) {
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, 1 copy per frame" : "off");
   if (env_ram)
-    log("down set: y pivot %d, cpu %u MHz at boot\n", pivot_y, (unsigned int)sctrlHENGetSpeed());
+    log("down set: y pivot %d, victims %s, cpu %u MHz at boot\n", pivot_y,
+        screen_victim_skip ? "left as is" : "counted", (unsigned int)sctrlHENGetSpeed());
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
