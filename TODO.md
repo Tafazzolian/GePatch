@@ -1,10 +1,8 @@
-dev26 built and **installed** 2026-12-19 (read back, sha256 c39b0c3d…c355; dev25 backed up to `../vita-backup/2026-12-19-dev25/`). [agent] After the test: copy `ux0:pspemu/ge_patch_dev.txt` (dev26 starts at line 13813), new `ux0:pspemu/ge_patch_shot_*.bin` (convert with `tools/shot2png.py`), any new `ge_patch_frame_*` files into `../vita-logs/<date>/`; read them with STATUS Next 3 "dev26".
+dev26 tested 2026-12-22 (log + owner; `../vita-logs/2026-12-22/`, STATUS Next 3 "dev26 result"). Still installed on the Vita. The device log has 14763 lines, so the next build starts at line 14764.
 
-[owner] dev26 test (no button; same track or place as for dev25; R+△ = screenshot of anything odd):
-1. Ridge Racers, ~2 minutes of racing on the dev25 track: fewer moments at half speed than dev25, or the same? Anything that looks different from dev25 (it should look identical)? Optional: hold L+R once during the race (one capture file, `_lr1`).
-2. Killzone, ~1-2 minutes: as in dev25, nothing missing?
-3. LocoRoco, ~1-2 minutes: as in dev25?
-Still owed from dev25 (answer with this round): Killzone and LocoRoco with no button as smooth as dev24's Down? Optional: which of Adrenaline's built-in filters (Sharp bilinear, Advanced AA, Scale2x; Ridge Racers with L held) looked best, and how far from GePatch's picture?
+[owner] Choose dev27 from STATUS Next 3 "dev27 options": D1 details on the LocoRoco vanish (recommended), V1 vanish diagnostic build, V2 guard-table fix, K1 Killzone fog level with D-pad Left, R2 dev26 as the new stable release (recommended), G1 other games.
+[owner] LocoRoco vanish (D1): what vanished, for how long, where; does it also happen with D-pad Right at the same place? Screenshot with R+△ (hold R, tap △): the Vita's PS+START screenshot comes out black.
+[owner] Optional: which of Adrenaline's built-in filters (Sharp bilinear, Advanced AA, Scale2x; Ridge Racers with L held) looked best, and how far from GePatch's picture?
 
 [owner] Stable fallback: GitHub release `dev25` (same prx in `../vita-backup/2026-12-19-dev25/`); older fallback tag `good-dev7`.
 
