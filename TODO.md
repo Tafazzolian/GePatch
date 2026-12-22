@@ -1,7 +1,12 @@
-dev26 tested 2026-12-22 (log + owner; `../vita-logs/2026-12-22/`, STATUS Next 3 "dev26 result"). Still installed on the Vita. The device log has 14763 lines, so the next build starts at line 14764.
+dev27 built and **installed** 2026-12-22 (read back, sha256 d5903715…4619; dev26 backed up to `../vita-backup/2026-12-22-dev26/`). [agent] After the test: copy `ux0:pspemu/ge_patch_dev.txt` (dev27 starts at line 14764), new `ux0:pspemu/ge_patch_shot_*.bin` (convert with `tools/shot2png.py`) into `../vita-logs/<date>/`; read them with STATUS Next 3 "dev27".
 
-[owner] Choose dev27 from STATUS Next 3 "dev27 options": D1 details on the LocoRoco vanish (recommended), V1 vanish diagnostic build, V2 guard-table fix, K1 Killzone fog level with D-pad Left, R2 dev26 as the new stable release (recommended), G1 other games.
-[owner] LocoRoco vanish (D1): what vanished, for how long, where; does it also happen with D-pad Right at the same place? Screenshot with R+△ (hold R, tap △): the Vita's PS+START screenshot comes out black.
+[owner] dev27 test, one run. Hold the button(s) from launching the game until it starts. **R+△** (hold R, tap △) the moment a background part vanishes, and note where on screen it was (top, bottom, sides).
+1. LocoRoco, the level where the background vanished, ~3 minutes on each boot: **no button**, then **D-pad Right**, then **Down+Left** (↙), then **Down+Right** (↘). Per boot: did the background vanish, how often?
+2. Killzone, the fog level, ~1 minute at the same spot with **D-pad Left** (nothing patched, PSP resolution), then ~1 minute with **no button**: fps feel on each.
+3. Optional: Ridge Racers, one race with no button: same as dev26?
+Also: how often did the background vanish in dev26 (once in a few minutes, or less)?
+
+[owner] R2 (publish dev26 as the new stable release) waits for the owner's go; dev27 adds only diagnostics and variants on button boots, so dev26 stays the candidate.
 [owner] Optional: which of Adrenaline's built-in filters (Sharp bilinear, Advanced AA, Scale2x; Ridge Racers with L held) looked best, and how far from GePatch's picture?
 
 [owner] Stable fallback: GitHub release `dev25` (same prx in `../vita-backup/2026-12-19-dev25/`); older fallback tag `good-dev7`.
