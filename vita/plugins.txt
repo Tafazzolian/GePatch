@@ -4,9 +4,10 @@
 # Comments only on their own lines.
 
 # GePatch dev build, only for the three test games
-UCES00002, ms0:/seplugins/ge_patch_dev.prx, on
-UCUS98646, ms0:/seplugins/ge_patch_dev.prx, on
-UCES00304, ms0:/seplugins/ge_patch_dev.prx, on
+# off 2026-12-23 for the NativeRes test (both hook the same GE calls); set back to on after it
+UCES00002, ms0:/seplugins/ge_patch_dev.prx, off
+UCUS98646, ms0:/seplugins/ge_patch_dev.prx, off
+UCES00304, ms0:/seplugins/ge_patch_dev.prx, off
 
 # XMB: off since dev3; turn on to retest the XMB
 vsh, ms0:/seplugins/ge_patch_dev.prx, off
