@@ -22,7 +22,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev27"
+#define GEPATCH_DEV_VERSION "dev28"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -3110,10 +3110,17 @@ static __attribute__((noinline)) void rrCheck(void) {
   if (ok && (strcmp(game_id, "UCES-00002") == 0 || strcmp(game_id, "UCUS-98646") == 0 ||
              strcmp(game_id, "UCES-00304") == 0)) {
     downSetup();
+    // dev28 (L1): LocoRoco keeps dev16's Y pivot 2048 (dev27's ↙ for it):
+    // pivot 3048 leaves less room above the screen before the GE's 4096-px
+    // triangle discard, and LocoRoco's background lost big triangles at the
+    // camera's far edges more often with it (dev27 result). Ridge Racers
+    // and Killzone keep 3048 (Ridge Racers' slab; no vanish in Killzone).
+    if (strcmp(game_id, "UCES-00304") == 0)
+      pivot_y = PIVOT;
     rr_default = 1;
     boot_kind = "default";
-    log("dev21 t=%u game %s: Down set on at the first list (default, no button)\n", (unsigned int)diagNow(),
-        game_id);
+    log("dev21 t=%u game %s: Down set on at the first list (default, no button), y pivot %d\n",
+        (unsigned int)diagNow(), game_id, pivot_y);
   } else {
     log("dev21 t=%u game %s at the first list: no Down set%s\n", (unsigned int)diagNow(),
         game_id[0] ? game_id : "?", ok ? "" : " (id not read)");
@@ -3244,7 +3251,8 @@ static __attribute__((noinline)) void reportStats(void) {
 // game flips (PSP res, its own format: Left/Right boots, movies). Raw pixels
 // after a 32-byte header ("GPSHOT1", w, h, stride, fmt, t); the agent turns
 // them into PNGs (tools/shot2png.py). Every boot, up to 20 per boot, polled
-// every 8th flip; each costs one card write (a short hitch).
+// every 2nd flip (dev28, S1; every 8th before, which missed quick taps);
+// each costs one card write (a short hitch).
 #define SHOT_MAX 20
 static char shot_path[96];
 static u32 shot_hdr[8];
@@ -3304,7 +3312,7 @@ static void shotFlip(void *topaddr, int bufferwidth, int pixelformat) {
   static int held_before;
   int held;
 
-  if ((++polls & 7) != 0)
+  if ((++polls & 1) != 0)
     return;
   held = shotHeld();
   if (held && !held_before)
