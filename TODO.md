@@ -1,7 +1,12 @@
-dev27 tested 2026-12-23 (log + owner + shots; `../vita-logs/2026-12-23/`, STATUS Next 3 "dev27 result"). Still installed on the Vita. The device log has 15970 lines, so the next build starts at line 15971.
+dev28 installed on the Vita 2026-12-23 (commit 1679434, sha256 ab78ba72…de36, read back from the Vita), test owed. The device log has 15970 lines, so dev28 starts at line 15971. dev28 = L1 (LocoRoco's no-button boot keeps Y pivot 2048, like dev27's ↙) + S1 (R+△ polled every 2nd flip, so a quick tap is caught). How to read it: STATUS Next 3 "dev28".
 
-[owner] Choose dev28 from STATUS Next 3 "dev28 options": L1 LocoRoco default with pivot 2048 (recommended), K2 Killzone on ↙ (only if you've seen see-through in Killzone), S1 screenshots caught on a quick tap, V4 victim detail log, R2 stable release (dev26 now, or dev28 after its test).
-[owner] Screenshots: hold R+△ for about half a second (the Right boot's shot in dev27 was missed, most likely a too-quick tap).
+[owner] Test (one run, ~10 minutes):
+1. LocoRoco, **no button**, the level where the background vanished, ~3 minutes, moving the camera to its far edges. Compare with dev27: how often did it vanish (no button on dev27 = the old rate; ↙ on dev27 = what L1 should give)? On a vanish, tap R+△ once, quickly (S1 check).
+2. LocoRoco, **D-pad Down** held at launch (pivot 3048 = dev27's no button), same spot, ~2 minutes, for the A/B. Skip it if step 1 is clearly better than dev27's no button.
+3. Ridge Racers and Killzone, **no button**, a minute each: nothing should change (both keep pivot 3048). One quick R+△ tap in each.
+Send back `ux0:pspemu/ge_patch_dev.txt` and the new `ux0:pspemu/ge_patch_shot_*.bin` files.
+[owner] After the test: R2, publish dev28 as the new stable release (recommended if LocoRoco is at least as good as dev27's ↙ and nothing else got worse), or keep dev25.
+
 [owner] Optional: which of Adrenaline's built-in filters (Sharp bilinear, Advanced AA, Scale2x; Ridge Racers with L held) looked best, and how far from GePatch's picture?
 
 [owner] Stable fallback: GitHub release `dev25` (same prx in `../vita-backup/2026-12-19-dev25/`); older fallback tag `good-dev7`.
