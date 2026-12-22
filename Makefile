@@ -19,10 +19,12 @@ PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build_prx.mak
 endif
 
-# Host unit tests for scale.h (any C compiler, no PSPSDK needed).
+# Host unit tests for scale.h and x1.h (any C compiler, no PSPSDK needed).
 HOST_CC ?= cc
 .PHONY: test
 test:
 	@mkdir -p build-host
 	$(HOST_CC) -std=c99 -Wall -Wextra -Werror -O1 -I. tests/test_scale.c -o build-host/test_scale
 	./build-host/test_scale
+	$(HOST_CC) -std=c99 -Wall -Wextra -Werror -O1 -I. tests/test_x1.c -o build-host/test_x1 -lm
+	./build-host/test_x1

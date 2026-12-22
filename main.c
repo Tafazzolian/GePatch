@@ -18,11 +18,12 @@
 
 #include "ge_constants.h"
 #include "scale.h"
+#include "x1.h"
 
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev29"
+#define GEPATCH_DEV_VERSION "dev30"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -2238,6 +2239,365 @@ static __attribute__((noinline)) int dispPass(u32 a) {
   return 0;
 }
 
+// ---- dev30: X1 census (measurement only; docs/x1-guardband-clipping.md 6) ----
+// D-pad Down+Left: every frame; Down+Right: every 8th frame. Transforms the
+// vertices of every eligible 3D draw on the CPU (x1.h) and counts its
+// triangles by class. Reads the game's vertices and the GE state the walker
+// already tracks (last_patched_word = the words the GE executes); writes
+// nothing into lists or p11. Logs only from the flip hook: the 5-s reports,
+// R+TRIANGLE shots and a one-time format table. The walker does not advance
+// the vertex address after 3D draws (state.vertex_addr), so the census keeps
+// its own copies, set at VADDR/IADDR and advanced in sampled frames.
+#define X1_CACHE 512 // vertices transformed per draw (16 bytes each)
+#define X1_FMT 16
+#define X1_EX_MAX 24
+#define X1_BOX 8
+enum { X1K_ENV, X1K_LINE, X1K_RECT, X1K_WGT, X1K_MORPH, X1K_COUNT, X1K_ADDR, X1K_N };
+typedef struct {
+  u32 d3, v3, tri, cls[X1_NCLS], rd, us, skip[X1K_N];
+} X1Count; // all u32: added as an array
+typedef struct {
+  u32 vt, prim, draws, a, nb, nc;
+} X1Fmt;
+static int x1_mode;   // 0 off, 1 every frame (Down+Left), 8 every 8th frame (Down+Right)
+static int x1_sample; // census in the current frame
+static float x1_world[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+static float x1_view[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+static float x1_proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+static u32 x1_wi, x1_vi, x1_pi;
+static int x1_dirty = 1;
+static float x1_m[16];
+static u32 x1_va, x1_ia;
+static X1View x1_v;
+static X1Clip x1_cache[X1_CACHE];
+static X1Count x1_fr, x1_win;
+static u32 x1_win_frames, x1_last_cls[X1_NCLS], x1_last_rd;
+static float x1_box[X1_BOX][4], x1_last_box[X1_BOX][4];
+static int x1_nbox, x1_last_nbox;
+static X1Fmt x1_fmt[X1_FMT];
+static int x1_fmt_logged, x1_ex_n, x1_ex_have;
+static u32 x1_ex[16]; // site, vt, prim, count, triangle, class, X0-2, Y0-2, W0-2 (x1000)
+static char x1_line[200];
+static const char *const x1_cls_name[X1_NCLS] = { "S", "O", "A", "A1", "N0", "NB", "NC" };
+
+static void x1Mtx(u32 cmd, u32 data) {
+  float f = f24ToFloat(data);
+
+  switch (cmd) {
+    case GE_CMD_WORLDMATRIXNUMBER:
+      x1_wi = data & 15;
+      break;
+    case GE_CMD_WORLDMATRIXDATA:
+      if (x1_wi < 12)
+        x1_world[x1_wi] = f;
+      x1_wi = (x1_wi + 1) & 15;
+      x1_dirty = 1;
+      break;
+    case GE_CMD_VIEWMATRIXNUMBER:
+      x1_vi = data & 15;
+      break;
+    case GE_CMD_VIEWMATRIXDATA:
+      if (x1_vi < 12)
+        x1_view[x1_vi] = f;
+      x1_vi = (x1_vi + 1) & 15;
+      x1_dirty = 1;
+      break;
+    case GE_CMD_PROJMATRIXNUMBER:
+      x1_pi = data & 15;
+      break;
+    case GE_CMD_PROJMATRIXDATA:
+      x1_proj[x1_pi & 15] = f;
+      x1_pi = (x1_pi + 1) & 15;
+      x1_dirty = 1;
+      break;
+    default:
+      break;
+  }
+}
+
+static int x1AddrOk(u32 a, u32 len) {
+  u32 e = a + len;
+  return e >= a && ((a >= 0x08000000 && e <= 0x0B000000) || (a >= 0x04000000 && e <= 0x04200000));
+}
+
+static void x1Advance(u32 count, u32 vsize) {
+  u32 idx = (state.vertex_type & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT;
+  if (idx)
+    x1_ia += count << (idx - 1);
+  else
+    x1_va += count * vsize;
+}
+
+static u32 x1Index(u32 idx, u32 i) {
+  if (idx == 1)
+    return ((u8 *)x1_ia)[i];
+  if (idx == 2)
+    return ((u16 *)x1_ia)[i];
+  return ((u32 *)x1_ia)[i] & 0xffff;
+}
+
+static void x1ViewSet(void) {
+  x1_v.sx = f24ToFloat(last_patched_word[GE_CMD_VIEWPORTXSCALE] & 0xffffff);
+  x1_v.sy = f24ToFloat(last_patched_word[GE_CMD_VIEWPORTYSCALE] & 0xffffff);
+  x1_v.cx = f24ToFloat(last_patched_word[GE_CMD_VIEWPORTXCENTER] & 0xffffff);
+  x1_v.cy = f24ToFloat(last_patched_word[GE_CMD_VIEWPORTYCENTER] & 0xffffff);
+  x1_v.offx = (float)(last_patched_word[GE_CMD_OFFSETX] & 0xffff) * (1.0f / 16.0f);
+  x1_v.offy = (float)(last_patched_word[GE_CMD_OFFSETY] & 0xffff) * (1.0f / 16.0f);
+  x1_v.pivx = (float)PIVOT;
+  x1_v.pivy = (float)pivot_y;
+  x1_v.scrw = (float)WIDTH;
+  x1_v.scrh = (float)HEIGHT;
+}
+
+static void x1Example(u32 *site, u32 vt, u32 prim, u32 count, u32 tri, int c, const X1Clip *p0, const X1Clip *p1,
+                      const X1Clip *p2) {
+  const X1Clip *p[3];
+  int k;
+
+  p[0] = p0, p[1] = p1, p[2] = p2;
+  x1_ex[0] = (u32)site, x1_ex[1] = vt, x1_ex[2] = prim, x1_ex[3] = count, x1_ex[4] = tri, x1_ex[5] = (u32)c;
+  for (k = 0; k < 3; k++) {
+    float dx = -99999.0f, dy = -99999.0f;
+    if (p[k]->w > 0.0f)
+      x1Draw2(&x1_v, p[k]->x, p[k]->y, p[k]->w, &dx, &dy);
+    x1_ex[6 + k] = (u32)(int)dx;
+    x1_ex[9 + k] = (u32)(int)dy;
+    x1_ex[12 + k] = (u32)(int)(p[k]->w * 1000.0f);
+  }
+  x1_ex_have = 1;
+}
+
+static __attribute__((noinline)) void x1Draw(u32 *site, u32 data) {
+  u32 vt = state.vertex_type, count = data & 0xffff, prim = (data >> 16) & 7;
+  u32 idx = (vt & GE_VTYPE_IDX_MASK) >> GE_VTYPE_IDX_SHIFT, pos, i, n, ntri, na = 0, nnb = 0, nnc = 0;
+  u8 vsize = 0, posoff = 0, visit = 0;
+  u16 lower = 0, upper = 0;
+  int k;
+
+  getVertexInfo(vt, &vsize, &posoff, &visit);
+  if (env_now) {
+    x1_fr.skip[X1K_ENV]++;
+    goto advance;
+  }
+  if (prim < GE_PRIM_TRIANGLES) {
+    x1_fr.skip[X1K_LINE]++;
+    goto advance;
+  }
+  if (prim > GE_PRIM_TRIANGLE_FAN) {
+    x1_fr.skip[X1K_RECT]++;
+    goto advance;
+  }
+  if (vt & GE_VTYPE_WEIGHT_MASK) {
+    x1_fr.skip[X1K_WGT]++;
+    goto advance;
+  }
+  if (vt & GE_VTYPE_MORPHCOUNT_MASK) {
+    x1_fr.skip[X1K_MORPH]++;
+    goto advance;
+  }
+  if (count < 3 || !vsize)
+    goto advance;
+  upper = count;
+  if (idx) {
+    if (!x1AddrOk(x1_ia, count << (idx - 1))) {
+      x1_fr.skip[X1K_ADDR]++;
+      goto advance;
+    }
+    GetIndexBounds((void *)x1_ia, count, vt, &lower, &upper);
+    upper += 1;
+  }
+  if (upper <= lower)
+    goto advance;
+  if (upper - lower > X1_CACHE) {
+    x1_fr.skip[X1K_COUNT]++;
+    goto advance;
+  }
+  if (!x1AddrOk(x1_va + lower * vsize, (upper - lower) * vsize)) {
+    x1_fr.skip[X1K_ADDR]++;
+    goto advance;
+  }
+  if (x1_dirty) {
+    x1Combine(x1_proj, x1_view, x1_world, x1_m);
+    x1_dirty = 0;
+  }
+  x1ViewSet();
+  pos = (vt & GE_VTYPE_POS_MASK) >> GE_VTYPE_POS_SHIFT;
+  for (i = lower; i < upper; i++) {
+    u32 a = x1_va + i * vsize + posoff;
+    float px, py, pz;
+    if (pos == 3) {
+      px = ((float *)a)[0], py = ((float *)a)[1], pz = ((float *)a)[2];
+    } else if (pos == 2) {
+      px = ((s16 *)a)[0] * (1.0f / 32768.0f), py = ((s16 *)a)[1] * (1.0f / 32768.0f),
+      pz = ((s16 *)a)[2] * (1.0f / 32768.0f);
+    } else {
+      px = ((s8 *)a)[0] * (1.0f / 128.0f), py = ((s8 *)a)[1] * (1.0f / 128.0f), pz = ((s8 *)a)[2] * (1.0f / 128.0f);
+    }
+    x1Transform(x1_m, px, py, pz, &x1_cache[i - lower]);
+  }
+  x1_fr.d3++;
+  x1_fr.v3 += upper - lower;
+  ntri = prim == GE_PRIM_TRIANGLES ? count / 3 : count - 2;
+  for (n = 0; n < ntri; n++) {
+    u32 i0, i1, i2;
+    float box[4];
+    int c;
+    if (prim == GE_PRIM_TRIANGLES)
+      i0 = 3 * n, i1 = i0 + 1, i2 = i0 + 2;
+    else if (prim == GE_PRIM_TRIANGLE_STRIP)
+      i0 = n, i1 = n + 1, i2 = n + 2;
+    else
+      i0 = 0, i1 = n + 1, i2 = n + 2;
+    if (idx)
+      i0 = x1Index(idx, i0), i1 = x1Index(idx, i1), i2 = x1Index(idx, i2);
+    i0 -= lower, i1 -= lower, i2 -= lower;
+    c = x1Classify(&x1_v, &x1_cache[i0], &x1_cache[i1], &x1_cache[i2], box);
+    x1_fr.cls[c]++;
+    if (c == X1_A || c == X1_NB || c == X1_NC) {
+      if (c == X1_A)
+        na++;
+      else if (c == X1_NB)
+        nnb++;
+      else
+        nnc++;
+      if (x1_nbox < X1_BOX) {
+        for (k = 0; k < 4; k++)
+          x1_box[x1_nbox][k] = box[k];
+        x1_nbox++;
+      }
+      if (!x1_ex_have && x1_ex_n < X1_EX_MAX)
+        x1Example(site, vt, prim, count, n, c, &x1_cache[i0], &x1_cache[i1], &x1_cache[i2]);
+    }
+  }
+  x1_fr.tri += ntri;
+  if (na + nnb + nnc)
+    x1_fr.rd++;
+  for (k = 0; k < X1_FMT; k++)
+    if (!x1_fmt[k].draws || (x1_fmt[k].vt == vt && x1_fmt[k].prim == prim))
+      break;
+  if (k < X1_FMT) {
+    x1_fmt[k].vt = vt, x1_fmt[k].prim = prim;
+    x1_fmt[k].draws++, x1_fmt[k].a += na, x1_fmt[k].nb += nnb, x1_fmt[k].nc += nnc;
+  }
+advance:
+  x1Advance(count, vsize);
+}
+
+// From the PRIM case's closing section, in sampled frames.
+static __attribute__((noinline)) void x1Prim(u32 *site, u32 data) {
+  u32 t0;
+
+  if ((*site >> 24) != GE_CMD_PRIM)
+    return; // dropped (NOP): the GE won't advance either
+  if ((state.vertex_type & GE_VTYPE_THROUGH_MASK) == GE_VTYPE_THROUGH) {
+    u8 vsize = 0, posoff = 0, visit = 0;
+    getVertexInfo(state.vertex_type, &vsize, &posoff, &visit);
+    x1Advance(data & 0xffff, vsize);
+    return;
+  }
+  t0 = sceKernelGetSystemTimeLow();
+  x1Draw(site, data);
+  x1_fr.us += sceKernelGetSystemTimeLow() - t0;
+}
+
+// Every flip (flip hook): a sampled frame goes into the 5-s window.
+static __attribute__((noinline)) void x1Flip(void) {
+  int k;
+
+  if (x1_sample) {
+    u32 *w = (u32 *)&x1_win, *f = (u32 *)&x1_fr;
+    for (k = 0; k < (int)(sizeof(X1Count) / 4); k++)
+      w[k] += f[k];
+    x1_win_frames++;
+    for (k = 0; k < X1_NCLS; k++)
+      x1_last_cls[k] = x1_fr.cls[k];
+    x1_last_rd = x1_fr.rd;
+    memcpy(x1_last_box, x1_box, sizeof(x1_box));
+    x1_last_nbox = x1_nbox;
+  }
+  memset(&x1_fr, 0, sizeof(x1_fr));
+  x1_nbox = 0;
+  x1_sample = x1_mode == 1 || (x1_mode && flip_serial % x1_mode == 0);
+}
+
+static int x1Clamp(float f) {
+  return f < -9999.0f ? -9999 : f > 9999.0f ? 9999 : (int)f;
+}
+
+static __attribute__((noinline)) void x1ExampleLog(void) {
+  u32 *e = x1_ex;
+  u32 len;
+
+  snprintf(x1_line, sizeof(x1_line), "x1ex t=%u site=%08x vt=%06x p=%u n=%u i=%u c=%s", (unsigned int)diagNow(),
+           (unsigned int)e[0], (unsigned int)e[1], (unsigned int)e[2], (unsigned int)e[3], (unsigned int)e[4],
+           x1_cls_name[e[5] % X1_NCLS]);
+  len = strlen(x1_line);
+  snprintf(x1_line + len, sizeof(x1_line) - len, " X=%d,%d,%d Y=%d,%d,%d", (int)e[6], (int)e[7], (int)e[8], (int)e[9],
+           (int)e[10], (int)e[11]);
+  len = strlen(x1_line);
+  snprintf(x1_line + len, sizeof(x1_line) - len, " W=%d,%d,%d\n", (int)e[12], (int)e[13], (int)e[14]);
+  log("%s", x1_line);
+  x1_ex_have = 0;
+  x1_ex_n++;
+}
+
+// At each 5-s report (60-s after 3 minutes): window totals (divide by fr
+// for per-frame values).
+static __attribute__((noinline)) void x1Report(void) {
+  X1Count *w = &x1_win;
+  u32 t = diagNow(), f = x1_win_frames, k;
+
+  if (f) {
+    log("x1 t=%u fr=%u d3=%u v3=%u tri=%u us=%u usf=%u nsv=%u\n", (unsigned int)t, (unsigned int)f,
+        (unsigned int)w->d3, (unsigned int)w->v3, (unsigned int)w->tri, (unsigned int)w->us,
+        (unsigned int)(w->us / f), (unsigned int)(w->v3 ? (u32)((float)w->us * 1000.0f / (float)w->v3) : 0));
+    log("x1c t=%u S=%u O=%u A=%u A1=%u N0=%u NB=%u NC=%u rd=%u\n", (unsigned int)t, (unsigned int)w->cls[X1_S],
+        (unsigned int)w->cls[X1_O], (unsigned int)w->cls[X1_A], (unsigned int)w->cls[X1_A1],
+        (unsigned int)w->cls[X1_N0], (unsigned int)w->cls[X1_NB], (unsigned int)w->cls[X1_NC], (unsigned int)w->rd);
+    for (k = 0; k < X1K_N; k++)
+      if (w->skip[k])
+        break;
+    if (k < X1K_N)
+      log("x1skip t=%u env=%u line=%u rect=%u wgt=%u morph=%u count=%u addr=%u\n", (unsigned int)t,
+          (unsigned int)w->skip[X1K_ENV], (unsigned int)w->skip[X1K_LINE], (unsigned int)w->skip[X1K_RECT],
+          (unsigned int)w->skip[X1K_WGT], (unsigned int)w->skip[X1K_MORPH], (unsigned int)w->skip[X1K_COUNT],
+          (unsigned int)w->skip[X1K_ADDR]);
+  }
+  if (x1_ex_have)
+    x1ExampleLog();
+  if (!x1_fmt_logged && t >= 150 && x1_fmt[0].draws) {
+    x1_fmt_logged = 1;
+    for (k = 0; k < X1_FMT && x1_fmt[k].draws; k++)
+      log("x1fmt vt=%06x p=%u draws=%u A=%u NB=%u NC=%u\n", (unsigned int)x1_fmt[k].vt, (unsigned int)x1_fmt[k].prim,
+          (unsigned int)x1_fmt[k].draws, (unsigned int)x1_fmt[k].a, (unsigned int)x1_fmt[k].nb,
+          (unsigned int)x1_fmt[k].nc);
+  }
+  memset(&x1_win, 0, sizeof(x1_win));
+  x1_win_frames = 0;
+}
+
+// At each R+TRIANGLE shot: the last sampled frame's at-risk triangles and up
+// to 8 of their boxes (PSP px of the game's screen), to lay over the shot.
+static __attribute__((noinline)) void x1Shot(void) {
+  u32 len;
+  int k;
+
+  snprintf(x1_line, sizeof(x1_line), "x1shot t=%u A=%u NB=%u NC=%u rd=%u box=", (unsigned int)diagNow(),
+           (unsigned int)x1_last_cls[X1_A], (unsigned int)x1_last_cls[X1_NB], (unsigned int)x1_last_cls[X1_NC],
+           (unsigned int)x1_last_rd);
+  for (k = 0; k < x1_last_nbox; k++) {
+    len = strlen(x1_line);
+    if (len > sizeof(x1_line) - 30)
+      break;
+    snprintf(x1_line + len, sizeof(x1_line) - len, "%d,%d-%d,%d ", x1Clamp(x1_last_box[k][0]),
+             x1Clamp(x1_last_box[k][1]), x1Clamp(x1_last_box[k][2]), x1Clamp(x1_last_box[k][3]));
+  }
+  len = strlen(x1_line);
+  x1_line[len] = '\n'; // len <= 196: room for the newline and the NUL
+  x1_line[len + 1] = 0;
+  log("%s", x1_line);
+}
+
 // TODO: when ignore_framebuf=1 or ignore_texture=1, dummy all non-control-flow instructions
 void patchGeList(u32 *list, u32 *stall) {
   if (videoPlaybackActive()) {
@@ -2303,6 +2663,14 @@ void patchGeList(u32 *list, u32 *stall) {
           // list += 16;
         // break;
 
+      // dev30 (X1 census): matrix uploads tracked on census boots.
+      case GE_CMD_WORLDMATRIXNUMBER:
+      case GE_CMD_VIEWMATRIXNUMBER:
+      case GE_CMD_PROJMATRIXNUMBER:
+        if (x1_mode)
+          x1Mtx(cmd, data);
+        break;
+
       // dev19 (D1): matrix words counted (dev25: near-plane push removed).
       case GE_CMD_PROJMATRIXDATA:
       case GE_CMD_BONEMATRIXDATA:
@@ -2310,6 +2678,8 @@ void patchGeList(u32 *list, u32 *stall) {
       case GE_CMD_VIEWMATRIXDATA:
       case GE_CMD_TGENMATRIXDATA:
         stats.mtx_words++;
+        if (x1_mode)
+          x1Mtx(cmd, data);
         break;
 
       // Handle control flow commands
@@ -2431,10 +2801,12 @@ void patchGeList(u32 *list, u32 *stall) {
 
       case GE_CMD_IADDR:
         state.index_addr = ((state.base | data) + state.offset) & 0x0fffffff;
+        x1_ia = state.index_addr; // dev30: the census's copy
         break;
 
       case GE_CMD_VADDR:
         state.vertex_addr = ((state.base | data) + state.offset) & 0x0fffffff;
+        x1_va = state.vertex_addr;
         break;
 
       case GE_CMD_VERTEXTYPE:
@@ -2688,6 +3060,8 @@ exit_loop:
           secClose();
         if (cap_open >= 0)
           capClose();
+        if (x1_sample)
+          x1Prim(list, data); // dev30: census boots only
         break;
 
       // dev26 (W1): the per-list copy (state.ge_cmd, cleared at every
@@ -3202,6 +3576,8 @@ static __attribute__((noinline)) void reportWalk(void) {
       (unsigned int)(stats.t2d_us / f), (unsigned int)(stats.scr_us / f), "");
   if (env_ram)
     reportDev23();
+  if (x1_mode)
+    x1Report();
 }
 
 // dev18 (S2): per flip, how long the game waits for vblank and for the GE.
@@ -3326,6 +3702,8 @@ static __attribute__((noinline)) void shotWrite(void *topaddr, int bufferwidth, 
   pspSdkSetK1(k1);
   log("shot t=%u %ux%u fmt=%u -> %s%s\n", (unsigned int)diagNow(), (unsigned int)w, (unsigned int)h,
       (unsigned int)fmt, shot_path, fd >= 0 ? "" : " (write failed)");
+  if (x1_mode)
+    x1Shot(); // dev30
 }
 
 static void shotFlip(void *topaddr, int bufferwidth, int pixelformat) {
@@ -3354,6 +3732,8 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   stats.flips++;
   flip_serial++;
   last_flip_us = sceKernelGetSystemTimeLow();
+  if (x1_mode)
+    x1Flip(); // dev30: before reportStats, so the frame is in the window
   if (((u32)topaddr & 0x0fffffff) && ((u32)topaddr & 0x0fffffff) != disp_addr[0]) {
     disp_addr[1] = disp_addr[0];
     disp_addr[0] = (u32)topaddr & 0x0fffffff;
@@ -3587,14 +3967,17 @@ int module_start(SceSize args, void *argp) {
   if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     downSetup();
     boot_kind = "down";
-    // dev27: Down+Left = the Down set with dev16's Y pivot 2048 (LocoRoco's
-    // vanishing background vs the 4096-px discard at the top edge);
-    // Down+Right = patch-table victims left as is (scale.h).
+    // dev30: Down+Left = X1 census on every frame, Down+Right = on every
+    // 8th frame (measurement only, docs/x1-guardband-clipping.md 6). The
+    // Down set stays as the default boot's (Y pivot 3048). dev27-29 had
+    // pivot 2048 (LocoRoco's default since dev28) and victims left as is
+    // (ruled out in dev27) here.
     if (pad.Buttons & PSP_CTRL_LEFT) {
-      pivot_y = PIVOT;
+      x1_mode = 1;
+      x1_sample = 1;
       boot_kind = "downleft";
     } else if (pad.Buttons & PSP_CTRL_RIGHT) {
-      screen_victim_skip = 1;
+      x1_mode = 8;
       boot_kind = "downright";
     }
   } else if (fixes_enabled && !upstream_screen && !old_default) {
@@ -3608,8 +3991,9 @@ int module_start(SceSize args, void *argp) {
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, 1 copy per frame" : "off");
   if (env_ram)
-    log("down set: y pivot %d, victims %s, cpu %u MHz at boot\n", pivot_y,
-        screen_victim_skip ? "left as is" : "counted", (unsigned int)sctrlHENGetSpeed());
+    log("down set: y pivot %d, victims %s, x1 census %s, cpu %u MHz at boot\n", pivot_y,
+        screen_victim_skip ? "left as is" : "counted",
+        x1_mode == 1 ? "every frame" : x1_mode ? "every 8th frame" : "off", (unsigned int)sctrlHENGetSpeed());
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
