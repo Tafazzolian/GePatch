@@ -1,8 +1,8 @@
-dev28 tested 2026-12-23 (log + owner + 4 shots; `../vita-logs/2026-12-23b/`, STATUS Next 3 "dev28 result"). Still installed on the Vita. The device log has 17146 lines, so the next build starts at line 17147.
+dev28 tested 2026-12-23 (log + owner + 4 shots; `../vita-logs/2026-12-23b/`, STATUS Next 3 "dev28 result") and published as the stable GitHub release. Still installed on the Vita. The device log has 17146 lines, so the next build starts at line 17147.
 
-[owner] R2: publish dev28 as the new stable release? (recommended; replaces dev25 as "latest")
-[owner] Nitro flicker: did dev26/dev27 show it too, and is it the same fast black flashing as before dev22 or weaker? Next Ridge Racers run: hold L+R during nitro (N4, frame capture).
-[owner] X1 (software guard-band clipping for the see-through road): go for a design session plus a measurement build? (STATUS Next 3 "dev29 options", odds and risks there)
+[owner] Read the two investigation reports when they land: `docs/x1-guardband-clipping.md` (software clipping for the see-through, Fable spike) and `docs/adrenaline-native-res-review.md` (Divi-0's Adrenaline-side renderer); then decide dev29 (measurement build for X1, trying adrenaline-native-res on the Vita, or neither).
+[owner] Next Ridge Racers run (N4): hold L+R during nitro when the dark flicker shows (frame capture).
+[owner] dev28 is now the stable release (GitHub `dev28`); fallback `dev25`.
 
 [owner] Optional: which of Adrenaline's built-in filters (Sharp bilinear, Advanced AA, Scale2x; Ridge Racers with L held) looked best, and how far from GePatch's picture?
 

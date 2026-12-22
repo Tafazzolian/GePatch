@@ -25,7 +25,7 @@ Test games so far: **Ridge Racers** (UCES-00002), **Killzone: Liberation** (UCUS
 
 ## Build and install
 
-- Ready-made: the latest stable build is the [`dev25` release](https://github.com/Tafazzolian/GePatch/releases/tag/dev25) (the prx tested on the device, with install steps and known limits). Newer `dev` builds are experiments until the tester confirms them.
+- Ready-made: the latest stable build is the [`dev28` release](https://github.com/Tafazzolian/GePatch/releases/tag/dev28) (the prx tested on the device, with install steps and known limits). Newer `dev` builds are experiments until the tester confirms them.
 - `./build.sh` runs the host unit tests (`make test`) and builds `ge_patch_dev.prx` with [PSPDEV](https://github.com/pspdev/pspdev) (native if `psp-config` is on `PATH`, else the pinned Docker image).
 - Copy `ge_patch_dev.prx` to `ux0:pspemu/seplugins/` and enable it per game in `ux0:pspemu/seplugins/plugins.txt` (Adrenaline 8 ignores game.txt); see [`vita/plugins.txt`](vita/plugins.txt). Keep Adrenaline's "Force high memory layout" off: the plugin uses the RAM at `0x0A000000`.
 
