@@ -1,12 +1,11 @@
-dev29 installed on the Vita 2026-12-23 (commit 04deb7b, sha256 2f6d405f…9eef, read back), test owed. The device log has 17503 lines, so dev29 starts at line 17504. dev29 = N5: Ridge Racers' nitro dark flicker fix. NativeRes is rolled back and GePatch is on again for the three games. How to read it: STATUS Next 3 "dev29".
+dev30 installed on the Vita 2026-12-23 (commit c384441, sha256 6e9e5d1a…cbcb, read back), test owed. The device log has 18483 lines, so dev30 starts at line 18484. dev30 = the X1 census for Ridge Racers' see-through road: it only measures, nothing on screen changes. No button = dev29. How to read it: STATUS Next 3 "dev30".
 
-[owner] Test (~10 minutes):
-1. Reboot the Vita first (NativeRes's taiHEN line was removed; it only goes away after a reboot).
-2. Ridge Racers, no button: a race with several nitros, also in heavy stretches where the frame rate drops. Is the dark flicker gone? If it still shows, hold L+R during it (frame capture).
-3. Killzone and LocoRoco, no button, a minute each: should be exactly as dev28.
-Send back `ux0:pspemu/ge_patch_dev.txt` and any new `ge_patch_frame_*`/`ge_patch_shot_*` files.
-
-[owner] X1 (software clipping, `docs/x1-guardband-clipping.md` §7), after the NativeRes test: (1) still wanted for Ridge Racers, LocoRoco, or neither? (2) OK to use RAM 0x0A600000-0x0A7FFFFF for data the GE reads (extends the p11 rule in AGENTS)? (3) dev29 boots as in §6.1 (no button = dev28, ↙ GE probe + census, ↘ census every 8th frame)?
+[owner] Test (~15 minutes):
+1. Ridge Racers with **D-pad Down+Right** held at launch: one race. Press R+△ several times when the road or walls turn see-through (and once on a clean stretch).
+2. Ridge Racers with **D-pad Down+Left**: one race. Is it smoother, the same, or slower than with no button? (This boot measures every frame, so a slowdown here is expected and is the number we want.)
+3. LocoRoco with **D-pad Down+Right**: a level where the background vanishes; R+△ on a vanish.
+Send back `ux0:pspemu/ge_patch_dev.txt` and the new `ge_patch_shot_*.bin` files.
+[owner] R2: publish dev29 (nitro fix) as the new stable release? (recommended: tested, the no-button boot of dev30 is the same)
 [owner] N5 (nitro flicker fix, STATUS Next 3 "dev28 nitro captures"): go for dev29?
 [owner] dev28 is now the stable release (GitHub `dev28`); fallback `dev25`.
 

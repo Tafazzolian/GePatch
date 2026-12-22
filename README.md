@@ -6,7 +6,7 @@ Test games so far: **Ridge Racers** (UCES-00002), **Killzone: Liberation** (UCUS
 
 ## How we work
 
-- One person owns the Vita and plays; an AI coding agent (Claude Code) reads the code, builds the plugin and reads the results. Nothing can be tested off the device, so every change is a numbered dev build (`dev1` … `dev29`) installed on the Vita over VitaShell's FTP, with the previous build backed up first.
+- One person owns the Vita and plays; an AI coding agent (Claude Code) reads the code, builds the plugin and reads the results. Nothing can be tested off the device, so every change is a numbered dev build (`dev1` … `dev30`) installed on the Vita over VitaShell's FTP, with the previous build backed up first.
 - Each build carries **diagnostics**: a log on the memory card (`ux0:pspemu/ge_patch_dev.txt`: frame rate, time spent walking the game's GE lists, drop counters, first-seen render targets and textures), frame captures (every draw of one frame) and, since dev23, screenshots of what the plugin shows. After a test the agent copies them back and reads them next to the tester's notes.
 - **Experiments go on boot buttons**, never silently into the default: holding a D-pad direction when a game starts picks the variant, so the default behaviour of games that already work stays as it was (rule since dev7: Killzone and LocoRoco must play as well as on `good-dev7`).
 - The tester decides each step: the agent writes the result of a build and proposes the next options with odds and risks; the next build contains only what was approved.
