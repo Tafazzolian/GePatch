@@ -4,7 +4,7 @@ dev28 tested 2026-12-23 (log + owner + 4 shots; `../vita-logs/2026-12-23b/`, STA
 1. Reboot the Vita, start Adrenaline. Pick Sharp (or Soft 2D) when it asks in the first game.
 2. Boot each game fresh, no savestates (especially none made under GePatch): Ridge Racers (a race and nitro), Killzone (the fog level), LocoRoco (the vanish level). Note the fps overlay (game fps, drawn, 1% low), whether the see-through road, the vanishing background and the nitro look right, and PSVshell's ARM clock (NativeRes forces 444 MHz). Photos with a phone (Vita screenshots can come out black).
 3. If file access hangs (a known NativeRes issue), reboot. Then tell the agent: it reads `ux0:data/nativeres/log.txt` and rolls back over FTP (remove the config line, delete the suprx, `ux0:data/nativeres/`, `seplugins/nativeres.prx` and its plugins.txt line, GePatch lines back on), unless NativeRes is the better choice.
-[owner] Read the two investigation reports when they land: `docs/x1-guardband-clipping.md` (software clipping for the see-through, Fable spike) and `docs/adrenaline-native-res-review.md` (Divi-0's Adrenaline-side renderer); then decide dev29 (measurement build for X1, trying adrenaline-native-res on the Vita, or neither).
+[owner] X1 (software clipping, `docs/x1-guardband-clipping.md` §7), after the NativeRes test: (1) still wanted for Ridge Racers, LocoRoco, or neither? (2) OK to use RAM 0x0A600000-0x0A7FFFFF for data the GE reads (extends the p11 rule in AGENTS)? (3) dev29 boots as in §6.1 (no button = dev28, ↙ GE probe + census, ↘ census every 8th frame)?
 [owner] N5 (nitro flicker fix, STATUS Next 3 "dev28 nitro captures"): go for dev29?
 [owner] dev28 is now the stable release (GitHub `dev28`); fallback `dev25`.
 
