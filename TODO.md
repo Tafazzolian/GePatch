@@ -1,6 +1,6 @@
 dev30 tested 2026-12-23 (STATUS Next 3 "dev30 result"): the X1 census costs 12-20 ms per frame in Ridge Racers races, so X1 as designed is a no-go; Ridge Racers' holes are not yet tied to a triangle class (census flaw in the near-plane classes). The Vita runs dev30; its no-button boot is dev29.
-[owner] X1: park it and keep the see-through as a known limit (recommended), or one more measurement build (dev31) to see whether a targeted fix could work (odds of a shipped fix ~15%)?
-[owner] dev29 is now the stable release (GitHub `dev29`); fallbacks `dev28`, `dev25`. Optional: put dev29 back on the Vita (backup in `../vita-backup/2026-12-23-dev29/`), because dev30's census code only runs on ↙/↘.
+X1 parked by the owner 2026-12-23 (see-through stays a known limit). dev29 is the stable release (GitHub `dev29`; fallbacks `dev28`, `dev25`) and runs on the Vita again (reinstalled 2026-12-23, read back).
+[owner] Next topic? Candidates (STATUS Open threads): Killzone fps (~30 in the fog level, 37-45 without the plugin), Killzone's intro movie (not covered by the movie fix), other games (G1, not taken so far).
 
 [owner] Optional: which of Adrenaline's built-in filters (Sharp bilinear, Advanced AA, Scale2x; Ridge Racers with L held) looked best, and how far from GePatch's picture?
 
