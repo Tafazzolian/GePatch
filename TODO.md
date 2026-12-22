@@ -1,11 +1,8 @@
-dev28 installed on the Vita 2026-12-23 (commit 1679434, sha256 ab78ba72…de36, read back from the Vita), test owed. The device log has 15970 lines, so dev28 starts at line 15971. dev28 = L1 (LocoRoco's no-button boot keeps Y pivot 2048, like dev27's ↙) + S1 (R+△ polled every 2nd flip, so a quick tap is caught). How to read it: STATUS Next 3 "dev28".
+dev28 tested 2026-12-23 (log + owner + 4 shots; `../vita-logs/2026-12-23b/`, STATUS Next 3 "dev28 result"). Still installed on the Vita. The device log has 17146 lines, so the next build starts at line 17147.
 
-[owner] Test (one run, ~10 minutes):
-1. LocoRoco, **no button**, the level where the background vanished, ~3 minutes, moving the camera to its far edges. Compare with dev27: how often did it vanish (no button on dev27 = the old rate; ↙ on dev27 = what L1 should give)? On a vanish, tap R+△ once, quickly (S1 check).
-2. LocoRoco, **D-pad Down** held at launch (pivot 3048 = dev27's no button), same spot, ~2 minutes, for the A/B. Skip it if step 1 is clearly better than dev27's no button.
-3. Ridge Racers and Killzone, **no button**, a minute each: nothing should change (both keep pivot 3048). One quick R+△ tap in each.
-Send back `ux0:pspemu/ge_patch_dev.txt` and the new `ux0:pspemu/ge_patch_shot_*.bin` files.
-[owner] After the test: R2, publish dev28 as the new stable release (recommended if LocoRoco is at least as good as dev27's ↙ and nothing else got worse), or keep dev25.
+[owner] R2: publish dev28 as the new stable release? (recommended; replaces dev25 as "latest")
+[owner] Nitro flicker: did dev26/dev27 show it too, and is it the same fast black flashing as before dev22 or weaker? Next Ridge Racers run: hold L+R during nitro (N4, frame capture).
+[owner] X1 (software guard-band clipping for the see-through road): go for a design session plus a measurement build? (STATUS Next 3 "dev29 options", odds and risks there)
 
 [owner] Optional: which of Adrenaline's built-in filters (Sharp bilinear, Advanced AA, Scale2x; Ridge Racers with L held) looked best, and how far from GePatch's picture?
 
