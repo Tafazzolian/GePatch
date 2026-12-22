@@ -23,7 +23,7 @@
 // Development build: own module name, file name and log, so it can sit
 // next to the original ge_patch.prx (enable only one of them).
 PSP_MODULE_INFO("GePatchDev", 0x1007, 1, 0);
-#define GEPATCH_DEV_VERSION "dev30"
+#define GEPATCH_DEV_VERSION "dev31"
 
 #define DRAW_NATIVE 0xABCDEF00
 
@@ -56,16 +56,19 @@ static int log_buffered = 0;
 static char log_buf[4096];
 static u32 log_len = 0;
 
+static u32 log_write_us, log_write_n; // dev31 (K3): card write time, every boot
 static __attribute__((noinline)) void logWrite(const char *msg, u32 len) {
   int k1 = pspSdkSetK1(0);
-
+  u32 t0 = sceKernelGetSystemTimeLow();
   SceUID fd = sceIoOpen(LOG_PATH, PSP_O_WRONLY | PSP_O_CREAT, 0777);
+
   if (fd >= 0) {
     sceIoLseek(fd, 0, PSP_SEEK_END);
     sceIoWrite(fd, msg, len);
     sceIoClose(fd);
   }
-
+  log_write_us += sceKernelGetSystemTimeLow() - t0;
+  log_write_n++;
   pspSdkSetK1(k1);
 }
 
@@ -3385,8 +3388,181 @@ unsigned int sceGeEdramGetSizePatched(void) {
   return 4 * 1024 * 1024;
 }
 
+// ---- dev31: K3, frame-time split (measurement only, D-pad Down+Left) ----
+// STATUS Next 3 "Killzone fps, K3 plan". Times the original GE/display calls
+// the hooks wrap (where the emulator could hold the game for its GPU), our
+// own hook work (frame copy; card writes are timed in logWrite), the waits
+// of the render thread (the one that submits GE lists), and peeks at the
+// GE's state, which never block: sceGeDrawSync(1) at each submit and flip,
+// sceGeListSync(qid, 1) at each stall update. Logged at the 5-s reports.
+static int (*_sceGeDrawSync)(int);
+#define K3S_N 6 // GE states: 0 done, 1 queued, 2 drawing, 3 stalling, 4 paused, 5 other
+typedef struct {
+  u32 enq_us, enq_n, stall_us, stall_n, dsp_us, dsp_n, own_enq_us, own_flip_us, copy_us, copy_n;
+  u32 flag_us, flag_n, sema_us, sema_n, delay_us, delay_n, sleep_us, sleep_n;
+  u32 ge_submit[K3S_N], ge_stall[K3S_N], ge_flip[K3S_N];
+} K3Count;
+static int k3_mode;
+static K3Count k3;
+static SceUID k3_thread = -1;
+static u32 k3_enq_t0, k3_flip_t0;
+
+static int k3State(int s) {
+  return s >= 0 && s < K3S_N - 1 ? s : K3S_N - 1;
+}
+
+static __attribute__((noinline)) int k3EnQueue(int head, const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+  u32 t0 = sceKernelGetSystemTimeLow();
+  int r;
+
+  k3.own_enq_us += t0 - k3_enq_t0;
+  k3_thread = sceKernelGetThreadId();
+  if (_sceGeDrawSync)
+    k3.ge_submit[k3State(_sceGeDrawSync(1))]++;
+  t0 = sceKernelGetSystemTimeLow();
+  r = head ? _sceGeListEnQueueHead(list, stall, cbid, arg) : _sceGeListEnQueue(list, stall, cbid, arg);
+  k3.enq_us += sceKernelGetSystemTimeLow() - t0;
+  k3.enq_n++;
+  return r;
+}
+
+static __attribute__((noinline)) int k3Stall(int qid, void *stall) {
+  u32 t0;
+  int r;
+
+  if (_sceGeListSync)
+    k3.ge_stall[k3State(_sceGeListSync(qid, 1))]++;
+  t0 = sceKernelGetSystemTimeLow();
+  r = _sceGeListUpdateStallAddr(qid, stall);
+  k3.stall_us += sceKernelGetSystemTimeLow() - t0;
+  k3.stall_n++;
+  return r;
+}
+
+static __attribute__((noinline)) int k3Display(void *topaddr, int bufferwidth, int pixelformat, int sync) {
+  u32 t0 = sceKernelGetSystemTimeLow();
+  int r;
+
+  k3.own_flip_us += t0 - k3_flip_t0;
+  if (_sceGeDrawSync)
+    k3.ge_flip[k3State(_sceGeDrawSync(1))]++;
+  t0 = sceKernelGetSystemTimeLow();
+  r = _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
+  k3.dsp_us += sceKernelGetSystemTimeLow() - t0;
+  k3.dsp_n++;
+  return r;
+}
+
+// Render-thread waits (installed on K3 boots only; other threads pay one
+// thread-id compare). Leaf wrappers like the dev18 wait timers.
+static int (*_sceKernelWaitEventFlag)(int, u32, u32, u32 *, SceUInt *);
+static int (*_sceKernelWaitEventFlagCB)(int, u32, u32, u32 *, SceUInt *);
+static int (*_sceKernelWaitSema)(SceUID, int, SceUInt *);
+static int (*_sceKernelWaitSemaCB)(SceUID, int, SceUInt *);
+static int (*_sceKernelDelayThread)(SceUInt);
+static int (*_sceKernelDelayThreadCB)(SceUInt);
+static int (*_sceKernelSleepThread)(void);
+static int (*_sceKernelSleepThreadCB)(void);
+#define K3_WAIT(us, n, call)                   \
+  if (sceKernelGetThreadId() != k3_thread)     \
+    return call;                               \
+  {                                            \
+    u32 t0 = sceKernelGetSystemTimeLow();      \
+    int r = call;                              \
+    k3.us += sceKernelGetSystemTimeLow() - t0; \
+    k3.n++;                                    \
+    return r;                                  \
+  }
+int k3WaitEventFlag(int id, u32 bits, u32 wait, u32 *out, SceUInt *timeout) {
+  K3_WAIT(flag_us, flag_n, _sceKernelWaitEventFlag(id, bits, wait, out, timeout))
+}
+int k3WaitEventFlagCB(int id, u32 bits, u32 wait, u32 *out, SceUInt *timeout) {
+  K3_WAIT(flag_us, flag_n, _sceKernelWaitEventFlagCB(id, bits, wait, out, timeout))
+}
+int k3WaitSema(SceUID id, int signal, SceUInt *timeout) {
+  K3_WAIT(sema_us, sema_n, _sceKernelWaitSema(id, signal, timeout))
+}
+int k3WaitSemaCB(SceUID id, int signal, SceUInt *timeout) {
+  K3_WAIT(sema_us, sema_n, _sceKernelWaitSemaCB(id, signal, timeout))
+}
+int k3DelayThread(SceUInt delay) {
+  K3_WAIT(delay_us, delay_n, _sceKernelDelayThread(delay))
+}
+int k3DelayThreadCB(SceUInt delay) {
+  K3_WAIT(delay_us, delay_n, _sceKernelDelayThreadCB(delay))
+}
+int k3SleepThread(void) {
+  K3_WAIT(sleep_us, sleep_n, _sceKernelSleepThread())
+}
+int k3SleepThreadCB(void) {
+  K3_WAIT(sleep_us, sleep_n, _sceKernelSleepThreadCB())
+}
+
+static void patchSyscall(const char *name, void *original, void *replacement);
+static void installK3Hooks(void) {
+#define K3_FIND(nid) (void *)FindProc("sceThreadManager", "ThreadManForUser", nid)
+  _sceKernelWaitEventFlag = K3_FIND(0x402FCF22);
+  _sceKernelWaitEventFlagCB = K3_FIND(0x328C546A);
+  _sceKernelWaitSema = K3_FIND(0x4E3A1105);
+  _sceKernelWaitSemaCB = K3_FIND(0x6D212BAC);
+  _sceKernelDelayThread = K3_FIND(0xCEADEB47);
+  _sceKernelDelayThreadCB = K3_FIND(0x68DA9E36);
+  _sceKernelSleepThread = K3_FIND(0x9ACE131E);
+  _sceKernelSleepThreadCB = K3_FIND(0x82826F70);
+#undef K3_FIND
+  patchSyscall("sceKernelWaitEventFlag", (void *)_sceKernelWaitEventFlag, k3WaitEventFlag);
+  patchSyscall("sceKernelWaitEventFlagCB", (void *)_sceKernelWaitEventFlagCB, k3WaitEventFlagCB);
+  patchSyscall("sceKernelWaitSema", (void *)_sceKernelWaitSema, k3WaitSema);
+  patchSyscall("sceKernelWaitSemaCB", (void *)_sceKernelWaitSemaCB, k3WaitSemaCB);
+  patchSyscall("sceKernelDelayThread", (void *)_sceKernelDelayThread, k3DelayThread);
+  patchSyscall("sceKernelDelayThreadCB", (void *)_sceKernelDelayThreadCB, k3DelayThreadCB);
+  patchSyscall("sceKernelSleepThread", (void *)_sceKernelSleepThread, k3SleepThread);
+  patchSyscall("sceKernelSleepThreadCB", (void *)_sceKernelSleepThreadCB, k3SleepThreadCB);
+}
+
+// At each 5-s report: window totals in us (divide by fr for per-frame values).
+static __attribute__((noinline)) void k3Report(u32 fr) {
+  K3Count *k = &k3;
+  u32 t = diagNow();
+  u32 *g;
+
+  log("kz t=%u fr=%u enq=%u/%u stall=%u/%u dsp=%u/%u\n", (unsigned int)t, (unsigned int)fr, (unsigned int)k->enq_us,
+      (unsigned int)k->enq_n, (unsigned int)k->stall_us, (unsigned int)k->stall_n, (unsigned int)k->dsp_us,
+      (unsigned int)k->dsp_n);
+  log("kzo t=%u own_enq=%u own_flip=%u copy=%u/%u log=%u/%u\n", (unsigned int)t, (unsigned int)k->own_enq_us,
+      (unsigned int)k->own_flip_us, (unsigned int)k->copy_us, (unsigned int)k->copy_n, (unsigned int)log_write_us,
+      (unsigned int)log_write_n);
+  log("kzw t=%u thr=%x flag=%u/%u sema=%u/%u delay=%u/%u sleep=%u/%u\n", (unsigned int)t, (unsigned int)k3_thread,
+      (unsigned int)k->flag_us, (unsigned int)k->flag_n, (unsigned int)k->sema_us, (unsigned int)k->sema_n,
+      (unsigned int)k->delay_us, (unsigned int)k->delay_n, (unsigned int)k->sleep_us, (unsigned int)k->sleep_n);
+  g = k->ge_submit;
+  log("kzge t=%u submit=%u,%u,%u,%u,%u,%u\n", (unsigned int)t, (unsigned int)g[0], (unsigned int)g[1],
+      (unsigned int)g[2], (unsigned int)g[3], (unsigned int)g[4], (unsigned int)g[5]);
+  g = k->ge_flip;
+  log("kzgf t=%u flip=%u,%u,%u,%u,%u,%u\n", (unsigned int)t, (unsigned int)g[0], (unsigned int)g[1],
+      (unsigned int)g[2], (unsigned int)g[3], (unsigned int)g[4], (unsigned int)g[5]);
+  if (k->stall_n) {
+    g = k->ge_stall;
+    log("kzgs t=%u stall=%u,%u,%u,%u,%u,%u\n", (unsigned int)t, (unsigned int)g[0], (unsigned int)g[1],
+        (unsigned int)g[2], (unsigned int)g[3], (unsigned int)g[4], (unsigned int)g[5]);
+  }
+  memset(&k3, 0, sizeof(k3));
+  log_write_us = log_write_n = 0;
+}
+
+static void copyFrameBufferNow(void);
 void copyFrameBuffer() {
+  u32 t0 = k3_mode ? sceKernelGetSystemTimeLow() : 0;
+  copyFrameBufferNow();
+  if (k3_mode) {
+    k3.copy_us += sceKernelGetSystemTimeLow() - t0;
+    k3.copy_n++;
+  }
+}
+
+static void copyFrameBufferNow(void) {
   if (videoPlaybackActive() || !native_frame_ready || !_sceGeListEnQueue)
+
     return;
 
   stats.copies++;
@@ -3420,12 +3596,14 @@ int sceGeListUpdateStallAddrPatched(int qid, void *stall) {
     }
   }
   pspSdkSetK1(k1);
-  return _sceGeListUpdateStallAddr(qid, stall);
+  return k3_mode ? k3Stall(qid, stall) : _sceGeListUpdateStallAddr(qid, stall);
 }
 
 static void rrCheck(void);
 
 int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+  if (k3_mode)
+    k3_enq_t0 = sceKernelGetSystemTimeLow();
   if (rr_pending)
     rrCheck();
   stats.lists++;
@@ -3445,17 +3623,19 @@ int sceGeListEnQueuePatched(const void *list, void *stall, int cbid, PspGeListAr
     restoreGeState();
   resetGeState();
   patchGeList((u32 *)((u32)list & 0x0fffffff), (u32 *)((u32)stall & 0x0fffffff));
-  return _sceGeListEnQueue(list, stall, cbid, arg);
+  return k3_mode ? k3EnQueue(0, list, stall, cbid, arg) : _sceGeListEnQueue(list, stall, cbid, arg);
 }
 
 int sceGeListEnQueueHeadPatched(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+  if (k3_mode)
+    k3_enq_t0 = sceKernelGetSystemTimeLow();
   if (rr_pending)
     rrCheck();
   stats.heads++;
   patch_clock++;
   resetGeState();
   patchGeList((u32 *)((u32)list & 0x0fffffff), (u32 *)((u32)stall & 0x0fffffff));
-  return _sceGeListEnQueueHead(list, stall, cbid, arg);
+  return k3_mode ? k3EnQueue(1, list, stall, cbid, arg) : _sceGeListEnQueueHead(list, stall, cbid, arg);
 }
 
 // Game ID for the log: the disc ID from UMD_DATA.BIN (ISO/UMD) plus the boot
@@ -3636,6 +3816,8 @@ static __attribute__((noinline)) void reportStats(void) {
     reportWalk();
   if (stats.vbl_calls || stats.sync_calls)
     reportWait();
+  if (k3_mode)
+    k3Report(stats.flips);
 
   memset(&stats, 0, sizeof(stats));
   last_report = now;
@@ -3724,6 +3906,8 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   static int previous_mode = -1;
   int native;
 
+  if (k3_mode)
+    k3_flip_t0 = sceKernelGetSystemTimeLow(); // dev31 (K3)
   if (!game_logged) {
     game_logged = 1;
     logGameInfo();
@@ -3767,17 +3951,20 @@ int sceDisplaySetFrameBufPatched(void *topaddr, int bufferwidth, int pixelformat
   if (!video_fallback) {
     // Upstream v0.2 display hook.
     copyFrameBuffer();
-    return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
+    return k3_mode ? k3Display(topaddr, bufferwidth, pixelformat, sync)
+                 : _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
   }
 
   if (!native) {
     // Video playing or nothing drawn yet: let Adrenaline show the PSP buffer.
     *(volatile u32 *)DRAW_NATIVE = 0;
-    return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
+    return k3_mode ? k3Display(topaddr, bufferwidth, pixelformat, sync)
+                 : _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
   }
 
   copyFrameBuffer();
-  return _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
+  return k3_mode ? k3Display(topaddr, bufferwidth, pixelformat, sync)
+                 : _sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
 }
 
 // ---- MPEG colour-conversion hooks (from gepatch-movie 1.0.0) ----
@@ -3967,14 +4154,13 @@ int module_start(SceSize args, void *argp) {
   if ((pad.Buttons & PSP_CTRL_DOWN) && fixes_enabled && !upstream_screen) {
     downSetup();
     boot_kind = "down";
-    // dev30: Down+Left = X1 census on every frame, Down+Right = on every
-    // 8th frame (measurement only, docs/x1-guardband-clipping.md 6). The
-    // Down set stays as the default boot's (Y pivot 3048). dev27-29 had
-    // pivot 2048 (LocoRoco's default since dev28) and victims left as is
-    // (ruled out in dev27) here.
+    // dev31: Down+Left = K3 frame-time timers (measurement only, STATUS
+    // Next 3 "Killzone fps, K3 plan"); Down+Right = dev30's X1 census on
+    // every 8th frame (X1 parked). The Down set stays as the default
+    // boot's (Y pivot 3048). dev30's Down+Left was the census on every
+    // frame; dev27-29 had pivot 2048 and victims left as is here.
     if (pad.Buttons & PSP_CTRL_LEFT) {
-      x1_mode = 1;
-      x1_sample = 1;
+      k3_mode = 1;
       boot_kind = "downleft";
     } else if (pad.Buttons & PSP_CTRL_RIGHT) {
       x1_mode = 8;
@@ -3991,9 +4177,10 @@ int module_start(SceSize args, void *argp) {
       !video_fallback ? "off(tri)" : video_switch ? "on" : "detect-only(circle)",
       (pad.Buttons & PSP_CTRL_SQUARE) ? "off(sq)" : "on", env_ram ? "ON(down): rows 0-540, env copy, composite+clut drop, 2d guard, 1 copy per frame" : "off");
   if (env_ram)
-    log("down set: y pivot %d, victims %s, x1 census %s, cpu %u MHz at boot\n", pivot_y,
+    log("down set: y pivot %d, victims %s, x1 census %s, k3 timers %s, cpu %u MHz at boot\n", pivot_y,
         screen_victim_skip ? "left as is" : "counted",
-        x1_mode == 1 ? "every frame" : x1_mode ? "every 8th frame" : "off", (unsigned int)sctrlHENGetSpeed());
+        x1_mode == 1 ? "every frame" : x1_mode ? "every 8th frame" : "off", k3_mode ? "on" : "off",
+        (unsigned int)sctrlHENGetSpeed());
   if (pad.Buttons & PSP_CTRL_SQUARE) {
     log_lines_left = 0;
     diag_enabled = 0;
@@ -4017,6 +4204,8 @@ int module_start(SceSize args, void *argp) {
   _sceDisplaySetFrameBuf = (void *)FindProc("sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
   patchSyscall("sceDisplaySetFrameBuf", (void *)_sceDisplaySetFrameBuf, sceDisplaySetFrameBufPatched);
   installWaitHooks();
+  if (k3_mode)
+    installK3Hooks(); // dev31: after installWaitHooks (sets _sceGeDrawSync/_sceGeListSync)
 
   if (video_fallback) {
     previous_module_handler = sctrlHENSetStartModuleHandler(onModuleStart);
