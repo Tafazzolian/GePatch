@@ -1,6 +1,6 @@
 # GePatch, native-resolution dev fork
 
-A hobby fork of [TheOfficialFloW's GePatch](https://github.com/TheOfficialFloW/GePatch) (v0.2), the [Adrenaline](https://github.com/TheOfficialFloW/Adrenaline) plugin that renders PSP games at the PS Vita's native 960x544 instead of 480x272. The goal: more games that look right and run smoothly at native resolution, on Adrenaline 8 (isage's fork, 8.0.2).
+A fork of [TheOfficialFloW's GePatch](https://github.com/TheOfficialFloW/GePatch) (v0.2), the [Adrenaline](https://github.com/TheOfficialFloW/Adrenaline) plugin that renders PSP games at the PS Vita's native 960x544 instead of 480x272. The goal: more games that look right and run smoothly at native resolution, on Adrenaline 8 (isage's fork, 8.0.2).
 
 Test games so far: **Ridge Racers** (UCES-00002), **Killzone: Liberation** (UCUS-98646) and **LocoRoco** (UCES-00304, a control game that already worked upstream).
 
